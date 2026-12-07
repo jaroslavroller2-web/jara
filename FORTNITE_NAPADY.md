@@ -13,8 +13,11 @@ Průběžný seznam nápadů. Zatím nic se nestaví, jen sbíráme.
 - Nástroj: UEFN (Unreal Editor for Fortnite, jen Windows) + Verse kód.
 - Pomoc od AI: Unreal MCP v UEFN – Claude Code se napojí přímo do editoru.
 - Zbraně: přes Item Granter / Item Spawner (aktuální sezóna většinou dostupná, mýtické a kolaborační věci nemusí).
-- **Ověřit jako první:** jestli Verse umí přikázat NPC botovi přikrčit se (v dokumentaci NPC se to nenašlo).
-  - Záloha, když to nepůjde: terč ve tvaru postavy, který rychle jezdí nahoru/dolů (simulace změny hitboxu), + pohyb do stran a skákání.
+- **Crouch botů – zjištěno: JDE to.** Verse má `guard_actions_component` s funkcemi `Crouch()` a `StandUp()` (pro NPC typu Guard).
+  - `Crouch()` běží, dokud ho něco nepřeruší → v kódu ho ukončit přes `race` s `Sleep` (např. 0,3 s), pak `StandUp()`, a opakovat ve smyčce.
+  - Pozor (test komunity): `StandUp()` během běžícího `Crouch()` nefungoval; samotný `Crouch()` někdy nefungoval bez předchozího `Idle()`/`RoamAround()`.
+  - Ještě ověřit v UEFN: jak rychle to jde, jestli se mění hitbox, jestli bot u toho může střílet.
+  - Záloha, kdyby to nefungovalo dobře: terč ve tvaru postavy, který rychle jezdí nahoru/dolů.
 
 ## Vydělávání
 - Výplaty za hraní (podíl z fondu podle času hráčů na mapě).
