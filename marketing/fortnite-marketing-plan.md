@@ -1,8 +1,8 @@
 # Marketingový plán – Fortnite aim training mapa
 
-Verze 2 · prosinec 2026 · jen organicky · stav: mapa ještě neexistuje, publikum 0
+Verze 3 · prosinec 2026 · organicky + placené boosty postů · stav: mapa ještě neexistuje, publikum 0
 
-Vstupy: rozpočet 0 Kč (jen organický marketing), 5–15 hodin týdně (mapa i marketing dohromady), jeden člověk, start od nuly, cílový trh globálně anglicky. Detaily produktu viz `FORTNITE_NAPADY.md`.
+Vstupy: organický marketing + vlastní peníze na boosty postů (orientačně do 2 000 Kč/měsíc), 5–15 hodin týdně (mapa i marketing dohromady), jeden člověk, start od nuly, cílový trh globálně anglicky. Detaily produktu viz `FORTNITE_NAPADY.md`.
 
 ---
 
@@ -19,7 +19,7 @@ Vstupy: rozpočet 0 Kč (jen organický marketing), 5–15 hodin týdně (mapa i
 
 **Cíl za 12 měsíců:** mapa s pravidelnými hráči (orientačně stovky hráčů denně, ověřit podle srovnatelných map na fortnite.gg), 2–5 tisíc sledujících na TikToku, první výplaty od Epicu.
 
-**Rozpočet:** 0 Kč. Všechno organicky: videa, komunity, spolupráce se streamery a tvůrci bez placení. Placenou propagaci zvážit až z prvních výplat.
+**Rozpočet:** organicky + boosty postů z vlastních peněz (orientačně do 2 000 Kč/měsíc). Boostovat jen videa, která už organicky fungují – viz pravidla v §4.
 
 ---
 
@@ -57,7 +57,7 @@ Vstupy: rozpočet 0 Kč (jen organický marketing), 5–15 hodin týdně (mapa i
 | Obsah | Žádný | 0 |
 | Značka (název, thumbnail) | Neexistuje | 0 |
 | Měření | Creator Portal od Epicu + fortnite.gg, zatím nenastaveno | 0 |
-| Rozpočet | 0 Kč, jen organicky | 0 |
+| Rozpočet | Boosty postů z vlastních peněz, orientačně do 2 000 Kč/měsíc | 1 |
 | Tým | 1 člověk, 5–15 h týdně | 1 |
 | Nástroje | Claude + marketingové skilly; UEFN a Windows PC je potřeba ověřit | 1 |
 
@@ -83,11 +83,21 @@ Vstupy: rozpočet 0 Kč (jen organický marketing), 5–15 hodin týdně (mapa i
 | **Mikro-streameři** (100–2 000 diváků) | Po spuštění | Bez placení: nabídnout exkluzivní první přístup, jejich jméno v mapě (např. „streamer's high score“) nebo vlastní obtížnost |
 | **Discord servery** (Fortnite trénink, komunity) | Po spuštění | Jen kde to pravidla dovolují |
 
+### Placené boosty postů (TikTok Promote / YouTube)
+
+Pravidla:
+1. **Boostovat jen vítěze.** Video musí mít organicky nadprůměrná zhlédnutí a komentáře (např. 2× víc než tvůj průměr). Boost slabého videa jsou vyhozené peníze.
+2. **Malé testy.** První boost 100–200 Kč na jedno video. Teprve když přinese sledující nebo hráče, dát víc.
+3. **Cíl boostu:** sledující nebo zhlédnutí profilu, ne „lajky“. Sledující jsou publikum na další videa a spuštění mapy.
+4. **Kdy:** nejdřív boostovat dev log videa (buduje publikum před spuštěním), největší část rozpočtu nechat na týden spuštění mapy.
+5. **Měřit:** cena za nového sledujícího (Kč ÷ noví sledující). Zapisovat každý boost do tabulky. Když je cena za sledujícího po 3 boostech pořád vysoká, přestat a dát peníze jinam.
+6. **Podmínky:** TikTok Promote vyžaduje účet 18+. Cílení na nezletilé je omezené, proto cílit na 18+ hráče Fortnitu (zájmy gaming / Fortnite).
+
 ### Kanály – teď ne
 
 | Kanál | Proč ne |
 |---|---|
-| Jakékoli placené reklamy (Google, Meta, TikTok) | Rozpočet 0 Kč. Navíc je Fortnite publikum mladé a cílení na nezletilé je omezené |
+| Klasické reklamní kampaně (Google Ads, Meta Ads) | Malý rozpočet; boost už funkčních postů je levnější a jednodušší |
 | Placené spolupráce se streamery | Rozpočet 0 Kč |
 | SEO / web | Hráči hledají mapy ve Fortnitu, ne na Googlu. Jednoduchá stránka může přijít později |
 
@@ -199,7 +209,7 @@ Vlastník všech úkolů: ty. Claude pomáhá s kódem (Verse), scénáři vide�
 | Acquisition | Scénáře a plán videí | `social`, `video` |
 | Acquisition | Spuštění mapy | `launch` |
 | Acquisition | Oslovení streamerů, brief, ceny | `influencer-marketing` |
-| Acquisition | Placená propagace (až z výplat) | `ads`, `ad-creative` |
+| Acquisition | Boosty postů: výběr videa, cílení, vyhodnocení | `ads`, `ad-creative` |
 | Acquisition | Reddit a Discord | `community-marketing` |
 | Activation | Názvy, popis mapy, texty v mapě | `copywriting` |
 | Retention | Co měřit a jak číst čísla | `analytics` |
@@ -226,7 +236,8 @@ Vlastník všech úkolů: ty. Claude pomáhá s kódem (Verse), scénáři vide�
 | Spolupráce s jinými tvůrci map (vzájemná propagace) | Acquisition | Q3 |
 | Turnaj o nejlepší skóre s malou cenou | Acquisition, Retention | Q3+ – ověřit pravidla Epicu i zákony o soutěžích |
 | Vlastní web / landing page | Acquisition | Q4+ – teď nepotřeba |
-| Placené reklamy | Acquisition | Vynechat – rozpočet 0 Kč; zvážit až z výplat |
+| Boost nejlepších videí | Acquisition | **Teď** – jen vítězná videa, malé testy |
+| Klasické reklamní kampaně | Acquisition | Vynechat – malý rozpočet |
 | E-mail / newsletter | Retention | Vynechat – hráči Fortnitu e-maily nečtou |
 
 ---
@@ -251,7 +262,7 @@ Pravidlo pro počítání: retenci počítat jen za skupiny hráčů, u kterých
 ### Otevřená rozhodnutí (blokují plán)
 
 1. **Funguje crouch botů dost rychle a mění se hitbox?** Bez toho padá hlavní prodejní argument. Ověřit v týdnu 1–2. Záloha: terč, který jezdí nahoru a dolů.
-2. **Věk 18+.** Výplaty od Epicu vyžadují dospělého. Pokud ti 18 ještě není, kdo bude držet účet tvůrce?
+2. **Věk 18+.** Výplaty od Epicu i boosty na TikToku vyžadují dospělého. Pokud ti 18 ještě není, kdo bude držet účet tvůrce?
 3. **Máš Windows PC na UEFN?**
 4. **Název mapy.** Pracovní návrhy: „Realistic Aim Trainer", „Crouch Spam Aim", „Real Player Aim". Před výběrem zkontrolovat, že ho nikdo nepoužívá.
 5. **Konkurence.** Těsně před spuštěním znovu projít aim mapy na fortnite.gg a ověřit, že nikdo nepřidal crouch-spam boty.
