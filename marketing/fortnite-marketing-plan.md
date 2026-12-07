@@ -1,8 +1,8 @@
 # Marketingový plán – Fortnite aim training mapa
 
-Verze 1 · prosinec 2026 · stav: mapa ještě neexistuje, publikum 0
+Verze 2 · prosinec 2026 · jen organicky · stav: mapa ještě neexistuje, publikum 0
 
-Vstupy: rozpočet do 2 000 Kč/měsíc, 5–15 hodin týdně (mapa i marketing dohromady), jeden člověk, start od nuly, cílový trh globálně anglicky. Detaily produktu viz `FORTNITE_NAPADY.md`.
+Vstupy: rozpočet 0 Kč (jen organický marketing), 5–15 hodin týdně (mapa i marketing dohromady), jeden člověk, start od nuly, cílový trh globálně anglicky. Detaily produktu viz `FORTNITE_NAPADY.md`.
 
 ---
 
@@ -19,7 +19,7 @@ Vstupy: rozpočet do 2 000 Kč/měsíc, 5–15 hodin týdně (mapa i marketing d
 
 **Cíl za 12 měsíců:** mapa s pravidelnými hráči (orientačně stovky hráčů denně, ověřit podle srovnatelných map na fortnite.gg), 2–5 tisíc sledujících na TikToku, první výplaty od Epicu.
 
-**Rozpočet:** první 2 měsíce 0 Kč. Pak 2 000 Kč měsíčně jen na to, co organicky prokázalo, že funguje (mikro-streameři nebo podpora nejlepších videí).
+**Rozpočet:** 0 Kč. Všechno organicky: videa, komunity, spolupráce se streamery a tvůrci bez placení. Placenou propagaci zvážit až z prvních výplat.
 
 ---
 
@@ -57,7 +57,7 @@ Vstupy: rozpočet do 2 000 Kč/měsíc, 5–15 hodin týdně (mapa i marketing d
 | Obsah | Žádný | 0 |
 | Značka (název, thumbnail) | Neexistuje | 0 |
 | Měření | Creator Portal od Epicu + fortnite.gg, zatím nenastaveno | 0 |
-| Rozpočet | Do 2 000 Kč/měsíc | 1 |
+| Rozpočet | 0 Kč, jen organicky | 0 |
 | Tým | 1 člověk, 5–15 h týdně | 1 |
 | Nástroje | Claude + marketingové skilly; UEFN a Windows PC je potřeba ověřit | 1 |
 
@@ -80,16 +80,15 @@ Vstupy: rozpočet do 2 000 Kč/měsíc, 5–15 hodin týdně (mapa i marketing d
 
 | Kanál | Kdy | Podmínka |
 |---|---|---|
-| **Mikro-streameři** (100–2 000 diváků) | Po spuštění | Mapa je stabilní a má dobrou retenci |
-| **Podpora nejlepších TikTok videí** | Měsíc 3+ | Video už organicky funguje; pozor, placená podpora může vyžadovat účet 18+ |
+| **Mikro-streameři** (100–2 000 diváků) | Po spuštění | Bez placení: nabídnout exkluzivní první přístup, jejich jméno v mapě (např. „streamer's high score“) nebo vlastní obtížnost |
 | **Discord servery** (Fortnite trénink, komunity) | Po spuštění | Jen kde to pravidla dovolují |
 
 ### Kanály – teď ne
 
 | Kanál | Proč ne |
 |---|---|
-| Google Ads / Meta Ads | Při 2 000 Kč měsíčně by vydělaly jen zlomek; Fortnite publikum je mladé a cílení na nezletilé je omezené |
-| Velcí streameři | Mimo rozpočet |
+| Jakékoli placené reklamy (Google, Meta, TikTok) | Rozpočet 0 Kč. Navíc je Fortnite publikum mladé a cílení na nezletilé je omezené |
+| Placené spolupráce se streamery | Rozpočet 0 Kč |
 | SEO / web | Hráči hledají mapy ve Fortnitu, ne na Googlu. Jednoduchá stránka může přijít později |
 
 ### Obsahové pilíře na TikTok / Shorts
@@ -170,7 +169,7 @@ Vlastník všech úkolů: ty. Claude pomáhá s kódem (Verse), scénáři vide�
 - [ ] Uzavřený test: 10–20 hráčů (kamarádi, Discord, komentáře pod videi). Sbírat zpětnou vazbu. *(Activation)*
 - [ ] Opravit hlavní problémy, přidat osobní rekord. *(Retention)*
 - [ ] Publikovat mapu. Video „It's finally out" + kód mapy. Příspěvek na Redditu. *(Acquisition)*
-- [ ] Napsat 5–10 mikro-streamerům: zdarma ukázka, případně malý placený shoutout (rozpočet 2 000 Kč). *(Acquisition)*
+- [ ] Napsat 10–20 mikro-streamerům: první přístup k mapě zdarma, výzva „porazíš můj rekord?“, jejich jméno na žebříčku. *(Acquisition)*
 
 ### Týdny 9–12 – Znásobit
 - [ ] Každý týden zkontrolovat data (viz §13) a zapsat do tabulky. *(Retention)*
@@ -189,7 +188,7 @@ Vlastník všech úkolů: ty. Claude pomáhá s kódem (Verse), scénáři vide�
 | **Q3** (měsíce 7–9) | Růst přes streamery a výzvy | 2+ spolupráce se streamery měsíčně, první prodeje v mapě |
 | **Q4** (měsíce 10–12) | Druhá mapa nebo velký update | Rozhodnout: rozšířit tuhle mapu, nebo použít publikum na další mapu |
 
-**Kdy zvýšit rozpočet:** až mapa vydělává víc, než stojí propagace. Pak reinvestovat část výplat do streamerů.
+**Kdy začít platit za propagaci:** až přijdou první výplaty od Epicu. Pak reinvestovat jejich část do mikro-streamerů nebo podpory videí, která už organicky fungují.
 
 ---
 
@@ -200,7 +199,7 @@ Vlastník všech úkolů: ty. Claude pomáhá s kódem (Verse), scénáři vide�
 | Acquisition | Scénáře a plán videí | `social`, `video` |
 | Acquisition | Spuštění mapy | `launch` |
 | Acquisition | Oslovení streamerů, brief, ceny | `influencer-marketing` |
-| Acquisition | Placená podpora videí (později) | `ads`, `ad-creative` |
+| Acquisition | Placená propagace (až z výplat) | `ads`, `ad-creative` |
 | Acquisition | Reddit a Discord | `community-marketing` |
 | Activation | Názvy, popis mapy, texty v mapě | `copywriting` |
 | Retention | Co měřit a jak číst čísla | `analytics` |
@@ -227,7 +226,7 @@ Vlastník všech úkolů: ty. Claude pomáhá s kódem (Verse), scénáři vide�
 | Spolupráce s jinými tvůrci map (vzájemná propagace) | Acquisition | Q3 |
 | Turnaj o nejlepší skóre s malou cenou | Acquisition, Retention | Q3+ – ověřit pravidla Epicu i zákony o soutěžích |
 | Vlastní web / landing page | Acquisition | Q4+ – teď nepotřeba |
-| Placené reklamy Google / Meta | Acquisition | Vynechat – malý rozpočet, mladé publikum |
+| Placené reklamy | Acquisition | Vynechat – rozpočet 0 Kč; zvážit až z výplat |
 | E-mail / newsletter | Retention | Vynechat – hráči Fortnitu e-maily nečtou |
 
 ---
@@ -252,7 +251,7 @@ Pravidlo pro počítání: retenci počítat jen za skupiny hráčů, u kterých
 ### Otevřená rozhodnutí (blokují plán)
 
 1. **Funguje crouch botů dost rychle a mění se hitbox?** Bez toho padá hlavní prodejní argument. Ověřit v týdnu 1–2. Záloha: terč, který jezdí nahoru a dolů.
-2. **Věk 18+.** Výplaty od Epicu i placená podpora na TikToku vyžadují dospělého. Pokud ti 18 ještě není, kdo bude držet účet tvůrce?
+2. **Věk 18+.** Výplaty od Epicu vyžadují dospělého. Pokud ti 18 ještě není, kdo bude držet účet tvůrce?
 3. **Máš Windows PC na UEFN?**
 4. **Název mapy.** Pracovní návrhy: „Realistic Aim Trainer", „Crouch Spam Aim", „Real Player Aim". Před výběrem zkontrolovat, že ho nikdo nepoužívá.
 5. **Konkurence.** Těsně před spuštěním znovu projít aim mapy na fortnite.gg a ověřit, že nikdo nepřidal crouch-spam boty.
