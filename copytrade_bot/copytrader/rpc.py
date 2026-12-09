@@ -10,8 +10,14 @@ import requests
 log = logging.getLogger(__name__)
 
 
+# Odpovědi, které znamenají „tohle RPC metodu nepodporuje / nepovolí“ – opakovat nemá smysl.
+UNSUPPORTED_MARKERS = ("403", "-32601", "-32602", "personal token", "not supported", "Method not found")
+
+
 class RpcError(Exception):
-    pass
+    @property
+    def unsupported(self) -> bool:
+        return any(m in str(self) for m in UNSUPPORTED_MARKERS)
 
 
 class SolanaRpc:
@@ -40,6 +46,8 @@ class SolanaRpc:
                 return data.get("result")
             except (requests.RequestException, RpcError, ValueError) as exc:
                 last_err = exc
+                if any(m in str(exc) for m in UNSUPPORTED_MARKERS):
+                    break  # metodu RPC nepodporuje – další pokusy jen zdržují
                 if attempt < retries:
                     time.sleep(delay)
                     delay = min(delay * 2, 8)
@@ -85,28 +93,32 @@ class SolanaRpc:
         """Největší token účty [(vlastník, surové množství)] a celkový supply.
 
         Používá indexované metody – veřejné RPC je často nepodporuje (pak RpcError
-        hned, bez opakování), Helius ano."""
-        largest = self.call("getTokenLargestAccounts", [mint, {"commitment": "confirmed"}], retries=0)
-        supply = self.call("getTokenSupply", [mint, {"commitment": "confirmed"}], retries=0)
+        s .unsupported), Helius ano. Vlastník None = účet je tak čerstvý, že ho RPC ještě
+        neukazuje (typicky dev / sniper v prvních vteřinách) – počítá se jako peněženka."""
+        largest = self.call("getTokenLargestAccounts", [mint, {"commitment": "confirmed"}], retries=1)
+        supply = self.call("getTokenSupply", [mint, {"commitment": "confirmed"}], retries=1)
         accounts = (largest or {}).get("value") or []
         addresses = [a["address"] for a in accounts]
-        infos = self.call("getMultipleAccounts", [addresses, {"encoding": "jsonParsed"}], retries=1) if addresses else {}
+        infos = self.call("getMultipleAccounts", [addresses, {"encoding": "jsonParsed", "commitment": "confirmed"}],
+                          retries=1) if addresses else {}
+        values = (infos or {}).get("value") or []
         owners = []
-        for acc, info in zip(accounts, (infos or {}).get("value") or []):
+        for i, acc in enumerate(accounts):
+            info = values[i] if i < len(values) else None
             owner = (((info or {}).get("data") or {}).get("parsed") or {}).get("info", {}).get("owner")
-            if owner:
-                owners.append((owner, int(acc["amount"])))
+            owners.append((owner, int(acc["amount"])))
         return owners, int(supply["value"]["amount"])
 
     def get_balance(self, address: str) -> int:
         res = self.call("getBalance", [address, {"commitment": "confirmed"}])
         return int(res["value"])
 
-    def get_token_balance(self, owner: str, mint: str) -> int:
+    def get_token_balance(self, owner: str, mint: str, retries: int | None = None) -> int:
         """Součet surových jednotek daného tokenu ve všech token účtech vlastníka."""
         res = self.call(
             "getTokenAccountsByOwner",
             [owner, {"mint": mint}, {"encoding": "jsonParsed", "commitment": "confirmed"}],
+            retries=retries,
         )
         total = 0
         for acc in res.get("value", []):
@@ -120,20 +132,31 @@ class SolanaRpc:
             [tx_base64, {"encoding": "base64", "skipPreflight": True, "maxRetries": 3}],
         )
 
-    def wait_for_confirmation(self, signature: str, timeout: float = 60.0) -> bool:
-        """True = potvrzeno bez chyby, False = transakce selhala nebo vypršel čas."""
+    def signature_status(self, signature: str, history: bool = False) -> str | None:
+        """"ok" = potvrzeno, "failed" = na chainu, ale s chybou, None = zatím nevidím."""
+        res = self.call("getSignatureStatuses", [[signature], {"searchTransactionHistory": history}], retries=1)
+        status = ((res or {}).get("value") or [None])[0]
+        if not status:
+            return None
+        if status.get("err"):
+            log.warning("Transakce %s selhala: %s", signature, status["err"])
+            return "failed"
+        if status.get("confirmationStatus") in ("confirmed", "finalized"):
+            return "ok"
+        return None
+
+    def wait_for_confirmation(self, signature: str, timeout: float = 90.0) -> bool:
+        """True = potvrzeno bez chyby, False = selhala nebo zatím nevíme (mohla projít později –
+        volající to ověří). Chyby RPC během čekání nejsou konec, zkouší se dál."""
         deadline = time.time() + timeout
         while time.time() < deadline:
-            res = self.call(
-                "getSignatureStatuses", [[signature], {"searchTransactionHistory": False}]
-            )
-            status = (res or {}).get("value", [None])[0]
+            try:
+                status = self.signature_status(signature)
+            except RpcError as exc:
+                log.warning("Stav transakce %s teď nejde zjistit: %s", signature[:12], exc)
+                status = None
             if status:
-                if status.get("err"):
-                    log.warning("Transakce %s selhala: %s", signature, status["err"])
-                    return False
-                if status.get("confirmationStatus") in ("confirmed", "finalized"):
-                    return True
+                return status == "ok"
             time.sleep(1.0)
         log.warning("Transakce %s nebyla potvrzena do %ss", signature, timeout)
         return False

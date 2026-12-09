@@ -214,7 +214,8 @@ Až budeš mít aspoň pár týdnů papírových výsledků a budou kladné:
 | `take_profit_x`, `take_profit_sell_pct` | profi „vybrat vklad“: při 2x prodat 50 % pozice, zbytek jede zdarma. Pak dál kopíruje prodeje tradera |
 | `stop_loss_pct` | pojistka: při ztrátě tolika % (výchozí 60) prodat vše. Hlavně pro případ, že trader prodá jinde nebo tokeny přesune a bot to neuvidí |
 | `max_hold_hours` | pozici starší než tolik hodin (výchozí 72) prodat |
-| `use_websocket` | obchod tradera zachytit hned přes websocket (~0.5 s), ne až při další kontrole. Kontrola každé 2 s zůstává jako záloha (s websocketem jednou za 10 s) |
+| `write_off_hours` | když Jupiter token vůbec neprodá (po rugu nemá kam), bot to zkouší s rostoucí prodlevou (1 min … 1 h) a ozve se jen jednou. Po tolika hodinách (výchozí 24) pozici odepíše jako ztrátu, ať neblokuje limity. Tokeny zůstanou v peněžence |
+| `use_websocket` | obchod tradera zachytit hned přes websocket (~0.5 s), ne až při další kontrole. Funguje jen s RPC, které zprávy opravdu posílá (Helius). Veřejné publicnode odběr nepotvrdí – pak bot jede dotazováním každé 2 s a napíše to do logu |
 | `priority_fee_mode` | `dynamic` (výchozí): poplatek odhadne Jupiter podle aktuálního provozu, se stropem `priority_fee_max_lamports`. `jito`: tip validátorům přes Jito, transakce jde i do Jito block engine (rychlejší při návalu). `fixed`: pevný `priority_fee_lamports` |
 | `max_daily_loss_sol` | denní limit ztráty: když realizovaná ztráta za dnešek (místní čas) dosáhne tolika SOL, bot do půlnoci nekupuje. Prodeje kopíruje dál. Počítá jen uzavřené obchody, ne propad otevřených pozic |
 | `trader_max_loss_sol` | když kopie jednoho tradera ztratí tolik SOL, bot ho pozastaví (viz `status` a `unpause`) |

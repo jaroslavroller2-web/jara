@@ -2,7 +2,6 @@
 tradera, který prodává hned po kopírovačích."""
 import json
 
-import pytest
 
 from copytrader.__main__ import main
 from copytrader.state import State

@@ -211,8 +211,39 @@ def test_live_executor_signs_jupiter_transaction():
     cfg = Config(mode="live", private_key=str(kp))
     ex = LiveExecutor(cfg, Jup(), Rpc())
     assert ex.pubkey == str(kp.pubkey())
-    assert ex._execute({}) == ("sigX", True)
+    sig, confirmed = ex._execute({})
+    assert confirmed and sig == str(sent["tx"].signatures[0])  # podpis známe i bez odpovědi RPC
     assert all(sent["tx"].verify_with_results())
+
+
+def test_live_execute_survives_rpc_errors_after_signing():
+    """RPC chyba po odeslání nesmí ztratit podpis – transakce mohla projít."""
+    from solders.hash import Hash
+    from solders.keypair import Keypair
+    from solders.message import MessageV0
+    from solders.signature import Signature
+    from solders.system_program import TransferParams, transfer
+    from solders.transaction import VersionedTransaction
+    from copytrader.rpc import RpcError
+
+    kp = Keypair()
+    ix = transfer(TransferParams(from_pubkey=kp.pubkey(), to_pubkey=Keypair().pubkey(), lamports=1))
+    unsigned = VersionedTransaction.populate(MessageV0.try_compile(kp.pubkey(), [ix], [], Hash.default()),
+                                             [Signature.default()])
+
+    class Jup:
+        def swap_transaction(self, quote, pubkey, fee):
+            return base64.b64encode(bytes(unsigned)).decode()
+
+    class Rpc:
+        def send_transaction(self, b64):
+            raise RpcError("sendTransaction selhalo: HTTP 503")
+
+        def wait_for_confirmation(self, sig):
+            raise RpcError("getSignatureStatuses selhalo: HTTP 429")
+
+    sig, confirmed = LiveExecutor(Config(mode="live", private_key=str(kp)), Jup(), Rpc())._execute({})
+    assert len(sig) > 60 and confirmed is False
 
 
 def test_skip_when_price_ran_far_above_trader(tmp_path):

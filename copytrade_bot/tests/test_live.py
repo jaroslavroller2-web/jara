@@ -4,13 +4,18 @@ from solders.keypair import Keypair
 
 from copytrader.bot import CopyBot
 from copytrader.config import Config, Trader
-from copytrader.executor import LiveExecutor, SkipTrade
+from copytrader.executor import LiveExecutor, PendingTx
 from copytrader.parser import SwapSignal
 from copytrader.rpc import RpcError
 from copytrader.rugcheck import mint_risks
 from copytrader.state import Position, State
 from fixtures import MINT, WALLET
 from test_bot import FakeJupiter, Silent
+
+
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch):
+    monkeypatch.setattr("copytrader.executor.time.sleep", lambda s: None)
 
 SIG = SwapSignal(side="buy", wallet=WALLET, mint=MINT, signature="t", block_time=None,
                  token_amount_raw=250_000_000, decimals=6, quote="SOL", quote_amount=0.1)
@@ -21,7 +26,7 @@ class Rpc:
         self.balances = list(balances)  # postupné odpovědi get_token_balance
         self.tx_error = tx_error
 
-    def get_token_balance(self, owner, mint):
+    def get_token_balance(self, owner, mint, retries=None):
         return self.balances.pop(0) if len(self.balances) > 1 else self.balances[0]
 
     def get_transaction(self, sig):
@@ -49,7 +54,7 @@ def test_unconfirmed_buy_that_landed_is_recorded():
 
 
 def test_unconfirmed_buy_without_tokens_is_skipped():
-    with pytest.raises(SkipTrade, match="nebyl potvrzen"):
+    with pytest.raises(PendingTx, match="zatím nepotvrzen"):
         live(Rpc([0, 0]), confirmed=False).buy(SIG, 100_000_000)
 
 

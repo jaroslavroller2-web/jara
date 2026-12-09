@@ -41,6 +41,7 @@ take_profit_sell_pct: 50      # kolik % pozice při take_profit_x prodat (50 % p
 stop_loss_pct: 60             # pojistka: při ztrátě 60 % prodat vše (i když bot prodej tradera nezachytí). 0 = vypnuto
 max_hold_hours: 72            # pozici starší než 72 h prodat (zapomenuté / přesunuté tokeny). 0 = vypnuto
 exit_check_sec: 15            # jak často kontrolovat ceny otevřených pozic
+write_off_hours: 24           # token, který Jupiter 24 h vůbec neprodá (rug), odepsat jako ztrátu, ať neblokuje limity
 
 # --- X (Twitter) – jen s X_BEARER_TOKEN v .env, jinak se nic neplatí ---
 x_max_results: 10             # kolik příspěvků načíst při kontrole po nákupu (10–100, ~0.005 $ za příspěvek)

@@ -4,6 +4,8 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import threading
+import time
 from dataclasses import dataclass
 
 from .config import Config
@@ -11,7 +13,7 @@ import requests
 
 from .jupiter import Jupiter, JupiterError, price_impact_pct, priority_fee_param
 from .parser import LAMPORTS_PER_SOL, SwapSignal, parse_swap
-from .rpc import SolanaRpc
+from .rpc import RpcError, SolanaRpc
 from .state import Position, State
 
 log = logging.getLogger(__name__)
@@ -19,6 +21,30 @@ log = logging.getLogger(__name__)
 
 class SkipTrade(Exception):
     """Obchod se nemá / nedá provést – důvod je v textu výjimky."""
+
+
+class Unsellable(SkipTrade):
+    """Jupiter token neprodá (žádná cesta, token neobchodovatelný) – typicky po rugu."""
+
+
+class PendingTx(SkipTrade):
+    """Transakce odešla, ale potvrzení zatím nepřišlo. Může ještě projít – bot ji sleduje dál.
+
+    before = zůstatek tokenu před odesláním, amount/out_sol = co se prodávalo a kolik SOL
+    nabízel Jupiter (pro odhad, kdyby se transakce nedala přečíst)."""
+
+    def __init__(self, sig: str, message: str, before: int = 0, amount: int = 0, out_sol: float = 0.0,
+                 out_raw: int = 0):
+        super().__init__(message)
+        self.sig, self.before, self.amount, self.out_sol, self.out_raw = sig, before, amount, out_sol, out_raw
+        self.at = time.time()  # skutečný čas odeslání (platnost transakce se měří v reálném čase)
+
+
+PENDING_EXPIRY_SEC = 180  # po tolika s je blockhash transakce určitě prošlý – už projít nemůže
+
+
+def _sell_error(exc: JupiterError) -> SkipTrade:
+    return SkipTrade(str(exc)) if exc.transient else Unsellable(f"Jupiter token neprodá: {exc}")
 
 
 @dataclass
@@ -92,13 +118,24 @@ class BaseExecutor:
             )
 
     def position_value_sol(self, position: Position) -> float | None:
-        """Kolik SOL by teď přinesl prodej celé pozice (None = Jupiter cenu nedá)."""
+        """Kolik SOL by teď přinesl prodej celé pozice (None = Jupiter teď cenu nedá).
+
+        Když Jupiter token neprodá vůbec (ne výpadek, ale „žádná cesta“), vyhodí Unsellable."""
         try:
             q = self.jup.quote_sell(position.mint, position.token_raw, self.cfg.slippage_bps)
         except JupiterError as exc:
+            if not exc.transient:
+                raise _sell_error(exc) from exc
             log.warning("Cena %s nedostupná: %s", position.mint[:6], exc)
             return None
         return int(q["outAmount"]) / LAMPORTS_PER_SOL
+
+    def resolve_pending_buy(self, info: dict) -> Fill | None:
+        """Nepotvrzený nákup: Fill = nakonec prošel, None = neprošel, PendingTx = pořád nevíme."""
+        return None
+
+    def resolve_pending_sell(self, position: Position) -> Fill | None:
+        return None
 
     def available_sol(self) -> float:
         raise NotImplementedError
@@ -144,7 +181,7 @@ class PaperExecutor(BaseExecutor):
             fill = Fill(token_raw, int(quote["outAmount"]) / LAMPORTS_PER_SOL, "jupiter")
         except JupiterError as exc:
             if signal is None:  # vlastní výstup bez ceny neprovádět – zkusí se při další kontrole
-                raise SkipTrade(f"není cena (Jupiter: {exc})") from exc
+                raise _sell_error(exc) from exc
             price = signal.price_sol()
             if price:
                 sol = price * token_raw / 10**position.decimals
@@ -178,22 +215,48 @@ class LiveExecutor(BaseExecutor):
     def available_sol(self) -> float:
         return self.rpc.get_balance(self.pubkey) / LAMPORTS_PER_SOL
 
+    def check_rpc(self) -> None:
+        """Live režim potřebuje RPC, které umí zůstatky tokenů (getTokenAccountsByOwner).
+        Veřejné publicnode to odmítá – bez toho by bot nepoznal, co koupil a prodal."""
+        try:
+            self.rpc.get_token_balance(self.pubkey, "So11111111111111111111111111111111111111112", retries=0)
+        except RpcError as exc:
+            if exc.unsupported:
+                raise SystemExit(
+                    "Tohle RPC nedovolí zjistit zůstatky tokenů, live režim s ním nejde. "
+                    "Dej do .env RPC_URL z Helius (zdarma): https://www.helius.dev"
+                ) from exc
+            log.warning("Kontrola RPC selhala (%s) – zkusím pokračovat", exc)
+
     def _execute(self, quote: dict) -> tuple[str, bool]:
-        """Pošle swap. Vrací (podpis, potvrzeno). Nepotvrzená transakce mohla i tak projít –
-        volající to dorovná podle zůstatku tokenu v peněžence."""
+        """Pošle swap. Vrací (podpis, potvrzeno). Po podpisu už nikdy nevyhodí výjimku:
+        transakce mohla odejít, i když RPC hlásí chybu – volající to dorovná podle zůstatku
+        a nepotvrzené transakce sleduje dál (PendingTx)."""
         from solders.transaction import VersionedTransaction
 
         cfg = self.cfg
         fee = priority_fee_param(cfg.priority_fee_mode, cfg.priority_fee_lamports,
                                  cfg.priority_fee_max_lamports, cfg.jito_tip_lamports)
-        tx_b64 = self.jup.swap_transaction(quote, self.pubkey, fee)
+        try:
+            tx_b64 = self.jup.swap_transaction(quote, self.pubkey, fee)
+        except JupiterError as exc:  # nic neodešlo
+            raise SkipTrade(f"Jupiter transakci nepostavil: {exc}") from exc
         unsigned = VersionedTransaction.from_bytes(base64.b64decode(tx_b64))
         signed = VersionedTransaction(unsigned.message, [self.keypair])
         signed_b64 = base64.b64encode(bytes(signed)).decode()
-        if cfg.priority_fee_mode == "jito":
-            self._send_jito(signed_b64)
-        sig = self.rpc.send_transaction(signed_b64)
-        return sig, self.rpc.wait_for_confirmation(sig)
+        sig = str(signed.signatures[0])  # podpis známe dřív, než transakce odejde
+        if cfg.priority_fee_mode == "jito":  # paralelně, ať čekání na Jito nezdrží normální odeslání
+            threading.Thread(target=self._send_jito, args=(signed_b64,), daemon=True).start()
+        try:
+            self.rpc.send_transaction(signed_b64)
+        except Exception as exc:
+            log.warning("Odeslání %s hlásí chybu (%s) – mohla i tak projít, ověřuji", sig[:12], exc)
+        try:
+            confirmed = self.rpc.wait_for_confirmation(sig)
+        except Exception as exc:
+            log.warning("Potvrzení %s nejde zjistit: %s", sig[:12], exc)
+            confirmed = False
+        return sig, confirmed
 
     def _send_jito(self, signed_b64: str) -> None:
         """Pošle transakci i do Jito block engine (tip dostane validátor, který ji zařadí).
@@ -206,9 +269,9 @@ class LiveExecutor(BaseExecutor):
         except requests.RequestException as exc:
             log.warning("Jito neodpověděl (%s), transakce jde jen přes RPC", exc)
 
-    def _balance(self, mint: str) -> int | None:
+    def _balance(self, mint: str, retries: int | None = None) -> int | None:
         try:
-            return self.rpc.get_token_balance(self.pubkey, mint)
+            return self.rpc.get_token_balance(self.pubkey, mint, retries=retries)
         except Exception as exc:  # RPC chyba nesmí rozbít účetnictví už odeslaného obchodu
             log.warning("Zůstatek %s nejde zjistit: %s", mint[:6], exc)
             return None
@@ -224,12 +287,19 @@ class LiveExecutor(BaseExecutor):
             return parsed
         return None
 
+    def _status(self, sig: str) -> str | None:
+        try:
+            return self.rpc.signature_status(sig, history=True)
+        except Exception as exc:
+            log.warning("Stav %s nejde zjistit: %s", sig[:12], exc)
+            return None
+
     def buy(self, signal: SwapSignal, lamports: int) -> Fill:
         try:
             quote, premium = self._buy_quote(signal, lamports)
         except JupiterError as exc:
             raise SkipTrade(str(exc)) from exc
-        before = self._balance(signal.mint) or 0
+        before = self._balance(signal.mint, retries=0) or 0  # rychle – nákup na to nečeká
         sig, confirmed = self._execute(quote)
         own = self._own_swap(sig, signal.mint, "buy") if confirmed else None
         if own:
@@ -241,20 +311,52 @@ class LiveExecutor(BaseExecutor):
         if confirmed:
             return Fill(int(quote["outAmount"]), lamports / LAMPORTS_PER_SOL, "jupiter", sig,
                         premium_pct=premium)
-        raise SkipTrade(f"nákup {sig} nebyl potvrzen a tokeny nepřišly")
+        raise PendingTx(sig, f"nákup {sig[:12]}… zatím nepotvrzen, sleduji ho dál", before=before,
+                        out_raw=int(quote["outAmount"]))
+
+    def resolve_pending_buy(self, info: dict) -> Fill | None:
+        sig, mint = info["sig"], info["mint"]
+        sol = info["lamports"] / LAMPORTS_PER_SOL
+        status = self._status(sig)
+        if status == "failed":
+            return None
+        if status == "ok":
+            own = self._own_swap(sig, mint, "buy")
+            if own:
+                return Fill(own.token_amount_raw, own.quote_amount, "chain", sig)
+            after = self._balance(mint)
+            if after is not None and after > info.get("before", 0):
+                return Fill(after - info.get("before", 0), sol, "balance", sig)
+            return Fill(int(info.get("out_raw", 0)), sol, "jupiter", sig)
+        if time.time() - info["at"] > PENDING_EXPIRY_SEC:  # prošlá – leda by stav RPC nevidělo
+            after = self._balance(mint)
+            if after is None:
+                raise PendingTx(sig, "zůstatek nejde ověřit")
+            return Fill(after - info.get("before", 0), sol, "balance", sig) if after > info.get("before", 0) else None
+        raise PendingTx(sig, "pořád čeká na potvrzení")
 
     def sell(self, position: Position, token_raw: int, signal: SwapSignal | None) -> Fill:
-        actual = self.rpc.get_token_balance(self.pubkey, position.mint)
-        token_raw = min(token_raw, actual)
-        if token_raw <= 0:
+        actual = self._balance(position.mint)
+        if actual is None:
+            raise SkipTrade("zůstatek tokenu nejde zjistit (RPC), zkusím znovu")
+        for _ in range(2):  # 0 může být jen zpožděný uzel RPC – ověřit, než pozici odepíšeme
+            if actual:
+                break
+            time.sleep(1.0)
+            actual = self._balance(position.mint) or 0
+        if actual <= 0:
+            if time.time() - position.opened_at < 120:  # čerstvý nákup – RPC ho ještě nemusí ukazovat
+                raise SkipTrade("tokeny z nákupu v peněžence zatím nevidím, zkusím znovu")
             # Tokeny nejsou (prodané mimo bota, přesunuté, nebo nákup dopadl jinak) – pozici uzavřít.
             return Fill(0, 0.0, "chain", None, wallet_empty=True)
+        token_raw = min(token_raw, actual)
         # Při prodeji chceme ven za každou cenu – vyšší skluz.
         slippage = max(self.cfg.slippage_bps, 3000)
         try:
             quote = self.jup.quote_sell(position.mint, token_raw, slippage)
         except JupiterError as exc:
-            raise SkipTrade(str(exc)) from exc
+            raise _sell_error(exc) from exc
+        out_sol = int(quote["outAmount"]) / LAMPORTS_PER_SOL
         sig, confirmed = self._execute(quote)
         own = self._own_swap(sig, position.mint, "sell") if confirmed else None
         after = self._balance(position.mint)
@@ -263,8 +365,27 @@ class LiveExecutor(BaseExecutor):
             return Fill(own.token_amount_raw, own.quote_amount, "chain", sig, wallet_empty=empty)
         if after is not None and after < actual:
             sold = actual - after
-            sol = int(quote["outAmount"]) / LAMPORTS_PER_SOL * sold / token_raw
-            return Fill(sold, sol, "balance", sig, wallet_empty=empty)
+            return Fill(sold, out_sol * sold / token_raw, "balance", sig, wallet_empty=empty)
         if confirmed:
-            return Fill(token_raw, int(quote["outAmount"]) / LAMPORTS_PER_SOL, "jupiter", sig, wallet_empty=empty)
-        raise SkipTrade(f"prodej {sig} nebyl potvrzen a tokeny neubyly")
+            return Fill(token_raw, out_sol, "jupiter", sig, wallet_empty=empty)
+        raise PendingTx(sig, f"prodej {sig[:12]}… zatím nepotvrzen, sleduji ho dál",
+                        before=actual, amount=token_raw, out_sol=out_sol)
+
+    def resolve_pending_sell(self, position: Position) -> Fill | None:
+        sig = position.pending_sig or ""
+        status = self._status(sig)
+        if status == "failed":
+            return None
+        if status is None and time.time() - position.pending_at <= PENDING_EXPIRY_SEC:
+            raise PendingTx(sig, "předchozí prodej pořád čeká na potvrzení")
+        after = self._balance(position.mint)
+        if after is None:
+            raise PendingTx(sig, "zůstatek nejde ověřit")
+        own = self._own_swap(sig, position.mint, "sell") if status == "ok" else None
+        if own:
+            return Fill(own.token_amount_raw, own.quote_amount, "chain", sig, wallet_empty=after == 0)
+        sold = position.pending_before - after
+        if sold <= 0:
+            return None  # tokeny neubyly – prodej neprošel
+        est = position.pending_out_sol * sold / position.pending_amount if position.pending_amount else 0.0
+        return Fill(sold, est, "balance", sig, wallet_empty=after == 0)

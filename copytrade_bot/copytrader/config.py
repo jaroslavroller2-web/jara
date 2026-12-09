@@ -52,6 +52,7 @@ class Config:
     trader_max_loss_sol: float = 0.3  # tradera, na jehož kopiích ztratíme tolik, pozastavit, 0 = vypnuto
     rebuy_cooldown_min: float = 240.0  # token, který jsme prodali, tolik minut znovu nekupovat, 0 = vypnuto
     quick_dump_sec: float = 60.0  # trader prodal do tolika s po našem nákupu a my prodělali = „prodej do kopírovačů“
+    write_off_hours: float = 24.0  # token, který Jupiter tolik hodin neprodá (rug), odepsat jako ztrátu
     max_quick_dumps: int = 3  # tolik takových prodejů z posledních 10 kopií = tradera pozastavit, 0 = vypnuto
 
     # Vlastní výstupy (jako profíci) – navíc ke kopírování prodejů tradera

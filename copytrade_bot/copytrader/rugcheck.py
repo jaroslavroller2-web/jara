@@ -63,6 +63,9 @@ def top_holders_pct(holders: list[tuple[str, int]], supply: int, top: int = 10) 
         return None
     wallets = []
     for owner, amount in holders:
+        if owner is None:  # účet ještě RPC neukazuje = čerstvý nákup, ber jako peněženku
+            wallets.append(amount)
+            continue
         try:
             if Pubkey.from_string(owner).is_on_curve():
                 wallets.append(amount)

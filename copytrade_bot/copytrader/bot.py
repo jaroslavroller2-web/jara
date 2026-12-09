@@ -8,7 +8,7 @@ from typing import Callable
 
 from .config import Config, Trader
 from .dexscreener import DexScreener, DexScreenerError
-from .executor import BaseExecutor, SkipTrade
+from .executor import PendingTx, Unsellable, BaseExecutor, SkipTrade
 from .notify import Notifier
 from .parser import LAMPORTS_PER_SOL, SwapSignal, parse_swap
 from .rpc import RpcError, SolanaRpc
@@ -20,7 +20,7 @@ from .xsignal import XClient, log_signal
 log = logging.getLogger("copytrader")
 
 SIGNATURE_PAGE = 25
-FALLBACK_POLL_SEC = 10.0  # záložní dotazování, když je websocket připojený
+MIN_POLL_GAP_SEC = 0.5  # i při záplavě zpráv z websocketu se ptát nejvýš 2x za sekundu
 
 
 def short(mint: str) -> str:
@@ -125,7 +125,8 @@ class CopyBot:
             raise SkipTrade(f"obchod je starší než {cfg.max_copy_delay_sec:.0f} s")
         if signal.sol_amount is not None and signal.sol_amount < cfg.min_trader_buy_sol:
             raise SkipTrade(f"trader dal jen {signal.sol_amount:.3f} SOL (min {cfg.min_trader_buy_sol})")
-        if signal.mint in self.state.positions:
+        if signal.mint in self.state.positions or any(
+                b["mint"] == signal.mint for b in self.state.pending_buys.values()):
             raise SkipTrade("tento token už držíme")
         closed_at = self.state.closed_mints.get(signal.mint)
         if cfg.rebuy_cooldown_min > 0 and closed_at and self.now() - closed_at < cfg.rebuy_cooldown_min * 60:
@@ -133,7 +134,7 @@ class CopyBot:
                 f"token jsme prodali před {(self.now() - closed_at) / 60:.0f} min, znovu nekupuji "
                 f"(rebuy_cooldown_min {cfg.rebuy_cooldown_min:g})"
             )
-        if len(self.state.positions) >= cfg.max_open_positions:
+        if len(self.state.positions) + len(self.state.pending_buys) >= cfg.max_open_positions:
             raise SkipTrade(f"limit {cfg.max_open_positions} otevřených pozic")
         if self.state.invested_sol + cfg.buy_amount_sol > cfg.max_total_sol + 1e-9:
             raise SkipTrade(f"limit celkem {cfg.max_total_sol} SOL v pozicích")
@@ -145,37 +146,52 @@ class CopyBot:
         liquidity = self.check_liquidity(signal)
 
         lamports = int(cfg.buy_amount_sol * LAMPORTS_PER_SOL)
-        fill = self.executor.buy(signal, lamports)
+        try:
+            fill = self.executor.buy(signal, lamports)
+        except PendingTx as exc:  # odešlo, ale nevíme, jestli prošlo – rozhodne se v check_exits
+            self.state.pending_buys[exc.sig] = {
+                "sig": exc.sig, "mint": signal.mint, "trader": trader.name, "decimals": signal.decimals,
+                "lamports": lamports, "before": exc.before, "out_raw": exc.out_raw, "at": exc.at,
+                "trader_sig": signal.signature, "note": "; ".join(n for n in (liquidity, holders) if n),
+            }
+            raise
         if fill.token_raw <= 0:
             raise SkipTrade("nákup nevrátil žádné tokeny")
+        self.open_position(trader.name, signal.mint, signal.decimals, fill, signal.signature,
+                           "; ".join(n for n in (liquidity, holders) if n), liquidity)
 
-        self.state.positions[signal.mint] = Position(
-            mint=signal.mint,
-            trader=trader.name,
+    def open_position(self, trader_name: str, mint: str, decimals: int, fill, trader_sig: str,
+                      note: str = "", liquidity: str = "", late: bool = False) -> None:
+        cfg = self.cfg
+        self.state.positions[mint] = Position(
+            mint=mint,
+            trader=trader_name,
             token_raw=fill.token_raw,
-            decimals=signal.decimals,
+            decimals=decimals,
             cost_sol=fill.sol,
             opened_at=self.now(),
             entry_signature=fill.signature,
-            trader_entry_signature=signal.signature,
+            trader_entry_signature=trader_sig,
         )
-        self.state.score(trader.name).copied += 1
+        self.state.score(trader_name).copied += 1
         log_trade(cfg.state_dir, {
-            "mode": cfg.mode, "side": "buy", "trader": trader.name, "mint": signal.mint,
-            "sol": round(fill.sol, 6), "tokens": fill.token_raw / 10**signal.decimals,
+            "mode": cfg.mode, "side": "buy", "trader": trader_name, "mint": mint,
+            "sol": round(fill.sol, 6), "tokens": fill.token_raw / 10**decimals,
             "pnl_sol": "", "price_source": fill.price_source, "our_signature": fill.signature or "",
-            "trader_signature": signal.signature,
+            "trader_signature": trader_sig,
             "note": "; ".join(n for n in (
-                "" if fill.premium_pct is None else f"{fill.premium_pct:+.0f}% vs trader", liquidity, holders) if n),
+                "" if fill.premium_pct is None else f"{fill.premium_pct:+.0f}% vs trader", note,
+                "potvrzeno později" if late else "") if n),
         })
         tag = "📝 PAPÍROVĚ" if cfg.mode == "paper" else "💸"
         premium = "" if fill.premium_pct is None else f", cena {fill.premium_pct:+.0f} % oproti traderovi"
         liq = f", {liquidity}" if liquidity else ""
+        later = " – nákup nakonec prošel" if late else ""
         self.notifier.send(
-            f"{tag} Koupeno {short(signal.mint)} za {fill.sol:.3f} SOL (kopie {trader.name}{premium}{liq})"
+            f"{tag} Koupeno {short(mint)} za {fill.sol:.3f} SOL (kopie {trader_name}{premium}{liq}){later}"
         )
-        if self.x:  # až po nákupu a na pozadí – kopie kvůli X nečeká
-            threading.Thread(target=self.report_x, args=(trader.name, signal.mint), daemon=True).start()
+        if self.x and not late:  # až po nákupu a na pozadí – kopie kvůli X nečeká
+            threading.Thread(target=self.report_x, args=(trader_name, mint), daemon=True).start()
 
     def report_x(self, trader_name: str, mint: str) -> None:
         symbol = self._symbols.get(mint)
@@ -240,6 +256,8 @@ class CopyBot:
         amount = pos.token_raw if full_exit else int(pos.token_raw * signal.sell_fraction)
         first_sell = not pos.trader_sold
         pos.trader_sold = True
+        if full_exit:  # kdyby náš prodej selhal, check_exits ho zkusí znovu
+            pos.exit_requested = True
         pnl = self.sell_position(pos, amount, full_exit, signal, f"{pct:.0f}% pozice tradera")
         if first_sell:
             self.check_quick_dump(trader, pos, signal, pnl)
@@ -268,13 +286,41 @@ class CopyBot:
             )
 
     def sell_position(self, pos: Position, amount: int, full_exit: bool,
-                      signal: SwapSignal | None, note: str) -> float | None:
+                      signal: SwapSignal | None, note: str, tp: bool = False) -> float | None:
         """Prodá `amount` tokenů z pozice a zaúčtuje zisk/ztrátu (kopie i vlastní výstupy).
 
         Vrací zisk/ztrátu tohoto prodeje v SOL (None, když se nic neprodávalo)."""
+        if pos.pending_sig:  # nejdřív vyřešit předchozí nepotvrzený prodej, ať neprodáme dvakrát
+            self.resolve_pending_sell(pos)
+            if pos.mint not in self.state.positions:
+                return None
+            amount = pos.token_raw if full_exit else min(amount, pos.token_raw)
         if amount <= 0:
             return None
-        fill = self.executor.sell(pos, amount, signal)
+        try:
+            fill = self.executor.sell(pos, amount, signal)
+        except PendingTx as exc:
+            pos.pending_sig, pos.pending_at = exc.sig, exc.at
+            pos.pending_before, pos.pending_amount, pos.pending_out_sol = exc.before, exc.amount, exc.out_sol
+            pos.pending_full, pos.pending_note, pos.pending_tp = full_exit, note, tp
+            raise
+        if tp:
+            pos.take_profit_done = True
+        return self._book_sell(pos, fill, full_exit, signal.signature if signal else "", note)
+
+    def resolve_pending_sell(self, pos: Position) -> None:
+        """Rozhodne o odeslaném, ale nepotvrzeném prodeji. PendingTx = pořád nevíme."""
+        fill = self.executor.resolve_pending_sell(pos)  # může vyhodit PendingTx
+        sig, full, note, tp = pos.pending_sig, pos.pending_full, pos.pending_note, pos.pending_tp
+        pos.pending_sig = None
+        if fill is None or (fill.token_raw <= 0 and not fill.wallet_empty):
+            log.info("Nepotvrzený prodej %s neprošel", (sig or "")[:12])
+            return
+        if tp:
+            pos.take_profit_done = True
+        self._book_sell(pos, fill, full, "", f"{note} (potvrzeno později)")
+
+    def _book_sell(self, pos: Position, fill, full_exit: bool, trader_sig: str, note: str) -> float:
         sold = min(fill.token_raw, pos.token_raw)
         closed = full_exit or fill.wallet_empty or sold >= pos.token_raw
         # Při uzavření se započítá celý zbylý náklad – i když v peněžence bylo méně
@@ -286,6 +332,7 @@ class CopyBot:
         pos.token_raw -= sold
         pos.cost_sol -= cost_part
         pos.realized_pnl_sol += pnl
+        pos.exit_failures, pos.next_exit_try, pos.unsellable_since = 0, 0.0, None
         if closed:
             self.state.positions.pop(pos.mint, None)
             self.remember_closed(pos.mint)
@@ -295,7 +342,7 @@ class CopyBot:
             "mode": self.cfg.mode, "side": "sell", "trader": pos.trader, "mint": pos.mint,
             "sol": round(fill.sol, 6), "tokens": sold / 10**pos.decimals, "pnl_sol": round(pnl, 6),
             "price_source": fill.price_source, "our_signature": fill.signature or "",
-            "trader_signature": signal.signature if signal else "", "note": note,
+            "trader_signature": trader_sig, "note": note,
         })
         sign = "+" if pnl >= 0 else ""
         self.notifier.send(
@@ -320,44 +367,102 @@ class CopyBot:
 
         Doplňuje kopírování prodejů tradera: vybere vklad při take_profit_x, pojistí
         proti propadu (stop_loss_pct, i když bot prodej tradera nezachytí – např. když
-        trader tokeny přesune jinam) a zavře zapomenuté pozice (max_hold_hours)."""
+        trader tokeny přesune jinam), zavře zapomenuté pozice (max_hold_hours), dokončí
+        prodej po traderovi, který předtím selhal, a vyřeší nepotvrzené transakce."""
+        self.resolve_pending_buys()
         for pos in list(self.state.positions.values()):
+            if self.now() < pos.next_exit_try:
+                continue
             try:
                 self._check_exit(pos)
+            except PendingTx as exc:
+                log.info("%s: %s", short(pos.mint), exc)
             except SkipTrade as exc:
-                self.notifier.send(f"⚠️ Vlastní výstup {short(pos.mint)} se nepovedl: {exc}")
+                self._exit_failed(pos, exc)
             except Exception as exc:  # jedna pozice nesmí zastavit ostatní
                 log.error("Kontrola výstupu %s selhala: %s", short(pos.mint), exc)
+                self._exit_failed(pos, exc, notify=False)
             finally:
                 self.state.save()
 
+    def _exit_failed(self, pos: Position, exc: Exception, notify: bool = True) -> None:
+        """Prodej nevyšel: další pokus až po prodlevě (1, 2, 4 … max 60 min), oznámení jen poprvé."""
+        pos.exit_failures += 1
+        delay = min(60 * 2 ** (pos.exit_failures - 1), 3600)
+        pos.next_exit_try = self.now() + delay
+        if isinstance(exc, Unsellable) and pos.unsellable_since is None:
+            pos.unsellable_since = self.now()
+        if notify and pos.exit_failures == 1:
+            self.notifier.send(f"⚠️ Vlastní výstup {short(pos.mint)} se nepovedl: {exc}. Zkusím to znovu.")
+
     def _check_exit(self, pos: Position) -> None:
         cfg = self.cfg
+        if pos.pending_sig:
+            self.resolve_pending_sell(pos)
+            if pos.mint not in self.state.positions:
+                return
+        if (pos.unsellable_since is not None and cfg.write_off_hours > 0
+                and self.now() - pos.unsellable_since >= cfg.write_off_hours * 3600):
+            self.write_off(pos)
+            return
+        if pos.exit_requested:
+            self.sell_position(pos, pos.token_raw, True, None, "prodej po traderovi (opakovaný pokus)")
+            return
         age_h = (self.now() - pos.opened_at) / 3600
         if cfg.max_hold_hours > 0 and age_h >= cfg.max_hold_hours:
-            self.notifier.send(f"⌛ {short(pos.mint)} držím {age_h:.0f} h, prodávám (max_hold_hours)")
-            self.sell_position(pos, pos.token_raw, True, None, f"max. doba držení {cfg.max_hold_hours:g} h")
+            self.sell_position(pos, pos.token_raw, True, None,
+                               f"⌛ max. doba držení {cfg.max_hold_hours:g} h (max_hold_hours)")
             return
-        if cfg.take_profit_x <= 0 and cfg.stop_loss_pct <= 0:
+        if cfg.take_profit_x <= 0 and cfg.stop_loss_pct <= 0 and cfg.write_off_hours <= 0:
             return
         if pos.cost_sol <= 0:
             return
-        value = self.executor.position_value_sol(pos)
+        value = self.executor.position_value_sol(pos)  # Unsellable = Jupiter token neprodá
         if value is None:
             return
+        pos.unsellable_since = None
         multiple = value / pos.cost_sol
         if cfg.stop_loss_pct > 0 and multiple <= 1 - cfg.stop_loss_pct / 100:
-            self.notifier.send(f"🛑 Stop loss {short(pos.mint)}: {(multiple - 1) * 100:+.0f} %, prodávám vše")
-            self.sell_position(pos, pos.token_raw, True, None, f"stop loss {(multiple - 1) * 100:+.0f} %")
+            self.sell_position(pos, pos.token_raw, True, None, f"🛑 Stop loss {(multiple - 1) * 100:+.0f} %")
         elif cfg.take_profit_x > 0 and not pos.take_profit_done and multiple >= cfg.take_profit_x:
             share = cfg.take_profit_sell_pct / 100
-            self.notifier.send(
-                f"🎯 Take profit {short(pos.mint)}: {multiple:.1f}x, prodávám {cfg.take_profit_sell_pct:g} %"
-            )
             full = share >= 0.999
             self.sell_position(pos, pos.token_raw if full else int(pos.token_raw * share), full, None,
-                               f"take profit {multiple:.1f}x")
-            pos.take_profit_done = True  # až po úspěšném prodeji, jinak se zkusí znovu
+                               f"🎯 Take profit {multiple:.1f}x, prodáno {cfg.take_profit_sell_pct:g} %", tp=True)
+
+    def write_off(self, pos: Position) -> None:
+        """Token Jupiter dlouho neprodá (rug, vytažená likvidita) – odepsat jako ztrátu, ať
+        pozice neblokuje limity. Tokeny zůstanou v peněžence."""
+        pnl = -pos.cost_sol
+        pos.realized_pnl_sol += pnl
+        self.state.positions.pop(pos.mint, None)
+        self.remember_closed(pos.mint)
+        self.record_pnl(pos.trader, pnl, True, pos.realized_pnl_sol)
+        note = (f"neprodejné {self.cfg.write_off_hours:g} h – odepsáno jako ztráta, "
+                "tokeny zůstaly v peněžence")
+        log_trade(self.cfg.state_dir, {
+            "mode": self.cfg.mode, "side": "sell", "trader": pos.trader, "mint": pos.mint, "sol": 0,
+            "tokens": 0, "pnl_sol": round(pnl, 6), "price_source": "write-off", "our_signature": "",
+            "trader_signature": "", "note": note,
+        })
+        self.notifier.send(f"🪦 {short(pos.mint)}: {note} ({pnl:+.3f} SOL)")
+
+    def resolve_pending_buys(self) -> None:
+        for sig, info in list(self.state.pending_buys.items()):
+            try:
+                fill = self.executor.resolve_pending_buy(info)
+            except PendingTx:
+                continue
+            except Exception as exc:
+                log.warning("Nepotvrzený nákup %s nejde ověřit: %s", sig[:12], exc)
+                continue
+            self.state.pending_buys.pop(sig, None)
+            if fill is None or fill.token_raw <= 0:
+                self.notifier.send(f"ℹ️ Nákup {short(info['mint'])} ({sig[:12]}…) neprošel, nic se nekoupilo")
+                continue
+            self.open_position(info["trader"], info["mint"], info["decimals"], fill, info.get("trader_sig", ""),
+                               info.get("note", ""), late=True)
+            self.state.save()
 
     # --- riziko: rug check, denní limit, skóre traderů --------------------
 
@@ -388,9 +493,16 @@ class CopyBot:
             return ""
         try:
             holders, supply = self.rpc.token_holders(signal.mint)
-        except (RpcError, KeyError, TypeError, ValueError) as exc:
-            self._holders_off_until = self.now() + 600
-            log.warning("Držitele nejde zjistit (%s) – na veřejném RPC to nejde, s Helius ano", exc)
+        except RpcError as exc:
+            if not exc.unsupported:  # Helius to umí, jen teď nestíhá – radši nekoupit naslepo
+                raise SkipTrade(f"držitele teď nejde ověřit ({exc})") from exc
+            if self._holders_off_until == 0:
+                log.warning("Držitele nejde zjistit (%s) – veřejné RPC to neumí, s Helius ano. "
+                            "Kontrola držitelů je vypnutá.", exc)
+            self._holders_off_until = self.now() + 3600
+            return ""
+        except (KeyError, TypeError, ValueError) as exc:  # nečekaný tvar odpovědi
+            log.warning("Držitele nejde přečíst (%s), kontrolu teď přeskakuji", exc)
             return ""
         pct = top_holders_pct(holders, supply)
         if pct is None:
@@ -444,13 +556,15 @@ class CopyBot:
             watcher.start()
         last_exit_check = 0.0
         while True:
-            started = self.now()
+            started = time.monotonic()
             wake.clear()
             self.poll_once()
             if self.now() - last_exit_check >= cfg.exit_check_sec:
                 self.check_exits()
                 last_exit_check = self.now()
-            # S websocketem stačí záložní dotaz jednou za čas, probudí nás zpráva o obchodu.
-            interval = FALLBACK_POLL_SEC if watcher and watcher.connected else cfg.poll_interval_sec
-            interval = min(interval, cfg.exit_check_sec)
-            wake.wait(max(0.0, interval - (self.now() - started)))
+            # Dotazování běží vždy v pravidelném tempu, websocket nás jen probudí dřív.
+            interval = min(cfg.poll_interval_sec, cfg.exit_check_sec)
+            wake.wait(max(0.0, interval - (time.monotonic() - started)))
+            gap = time.monotonic() - started
+            if gap < MIN_POLL_GAP_SEC:  # záplava zpráv (spam na peněženku) nesmí zahltit RPC
+                time.sleep(MIN_POLL_GAP_SEC - gap)

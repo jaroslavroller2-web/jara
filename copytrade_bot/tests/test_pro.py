@@ -132,8 +132,8 @@ def test_holder_check_backs_off_when_rpc_cannot(tmp_path):
     rpc.add(buy_tx(2.0, TOKENS, sig="b2", block_time=1_000_005))
     bot.cfg.max_open_positions = 1  # druhý nákup stejného tokenu stejně neprojde, jde o počet dotazů
     bot.check_holders(state.positions[MINT])
-    assert len(calls) == 1  # do 10 minut se nezkouší znovu
-    bot.now = lambda: NOW + 601
+    assert len(calls) == 1  # hodinu se nezkouší znovu (RPC to neumí)
+    bot.now = lambda: NOW + 3601
     bot.check_holders(state.positions[MINT])
     assert len(calls) == 2
 
@@ -175,7 +175,7 @@ def test_stop_loss_sells_everything(tmp_path):
     assert state.positions == {}
     assert state.realized_pnl_sol == pytest.approx(-0.065, rel=0.01)
     assert any("Stop loss" in m for m in notes.messages)
-    assert "stop loss -65 %" in (tmp_path / "trades.csv").read_text()
+    assert "Stop loss -65 %" in (tmp_path / "trades.csv").read_text()
 
 
 def test_small_dip_does_nothing(tmp_path):
@@ -209,6 +209,9 @@ def test_failed_take_profit_sale_is_retried(tmp_path):
     assert not state.positions[MINT].take_profit_done
     assert any("Vlastní výstup" in m for m in notes.messages)
     bot.executor.sell = real_sell
+    bot.check_exits()  # hned ne – prodleva po chybě (1 min)
+    assert not state.positions[MINT].take_profit_done
+    bot.now = lambda: NOW + 61
     bot.check_exits()
     assert state.positions[MINT].take_profit_done
 
@@ -235,14 +238,15 @@ def test_watcher_subscribes_each_wallet_and_wakes(monkeypatch):
 
     class FakeWs:
         msgs = [json.dumps({"jsonrpc": "2.0", "result": 1, "id": 1}),
+                json.dumps({"jsonrpc": "2.0", "result": 2, "id": 2}),
                 json.dumps({"jsonrpc": "2.0", "method": "logsNotification", "params": {}})]
 
         def send(self, m):
             sent.append(json.loads(m))
 
-        def recv(self):
+        def recv_data(self, control_frame=False):
             if self.msgs:
-                return self.msgs.pop(0)
+                return 1, self.msgs.pop(0)
             w.stop()
             raise Timeout()
 
@@ -263,4 +267,64 @@ def test_watcher_subscribes_each_wallet_and_wakes(monkeypatch):
     w = watcher_mod.TradeWatcher("wss://x", ["A", "B"], wake)
     w._listen(FakeModule)
     assert [m["params"][0]["mentions"] for m in sent] == [["A"], ["B"]]
-    assert wake.is_set()
+    assert wake.is_set() and w.connected and w.delivering
+
+
+def _fake_ws_module(frames, now):
+    """frames: seznam (opcode, text) nebo "timeout"; now: [čas] pro time.monotonic."""
+    class Timeout(Exception):
+        pass
+
+    class FakeWs:
+        pings = 0
+
+        def send(self, m):
+            pass
+
+        def recv_data(self, control_frame=False):
+            if not frames:
+                raise AssertionError("došly zprávy")
+            f = frames.pop(0)
+            if f == "timeout":
+                now[0] += 30
+                raise Timeout()
+            return f
+
+        def ping(self):
+            FakeWs.pings += 1
+
+        def close(self):
+            pass
+
+    class FakeModule:
+        WebSocketTimeoutException = Timeout
+
+        @staticmethod
+        def create_connection(url, timeout, sslopt):
+            return FakeWs()
+
+    return FakeModule, FakeWs
+
+
+def test_watcher_not_connected_until_subscription_acked_and_rejects_errors(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(watcher_mod.time, "monotonic", lambda: now[0])
+    ack = (1, json.dumps({"jsonrpc": "2.0", "result": 5, "id": 1}))
+    err = (1, json.dumps({"jsonrpc": "2.0", "error": {"code": -32601, "message": "nope"}, "id": 2}))
+    mod, _ = _fake_ws_module([ack, err], now)
+    w = watcher_mod.TradeWatcher("wss://x", ["A", "B"], threading.Event())
+    with pytest.raises(RuntimeError, match="odběr odmítnut"):
+        w._listen(mod)
+    assert not w.connected
+
+
+def test_watcher_detects_dead_connection_via_missing_pong(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(watcher_mod.time, "monotonic", lambda: now[0])
+    ack = (1, json.dumps({"jsonrpc": "2.0", "result": 5, "id": 1}))
+    pong = (0xA, b"")
+    mod, ws = _fake_ws_module([ack, "timeout", pong, "timeout", "timeout", "timeout", "timeout"], now)
+    w = watcher_mod.TradeWatcher("wss://x", ["A"], threading.Event())
+    with pytest.raises(RuntimeError, match="žádná odpověď"):
+        w._listen(mod)
+    assert w.connected and not w.delivering and ws.pings == 4  # pong po prvním pingu spojení prodloužil

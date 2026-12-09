@@ -21,6 +21,19 @@ class Position:
     realized_pnl_sol: float = 0.0  # zisk/ztráta z dosavadních částečných prodejů
     take_profit_done: bool = False  # vlastní take profit (take_profit_x) už proběhl
     trader_sold: bool = False  # trader už z pozice prodával (rychlý prodej se hodnotí jen poprvé)
+    # Odeslaný, ale nepotvrzený prodej (live) – vyřeší se před dalším prodejem z pozice.
+    pending_sig: str | None = None
+    pending_at: float = 0.0
+    pending_before: int = 0  # zůstatek tokenu před odesláním
+    pending_amount: int = 0
+    pending_out_sol: float = 0.0  # kolik SOL nabízel Jupiter (odhad, když transakci nejde přečíst)
+    pending_full: bool = False
+    pending_note: str = ""
+    pending_tp: bool = False  # šlo o take profit
+    exit_requested: bool = False  # trader prodal vše, ale náš prodej selhal – zkoušet znovu
+    exit_failures: int = 0  # neúspěšné pokusy o prodej za sebou
+    next_exit_try: float = 0.0  # dřív se o prodej nepokoušet (prodleva po chybách)
+    unsellable_since: float | None = None  # od kdy Jupiter token neprodá
 
     @property
     def token_amount(self) -> float:
@@ -39,6 +52,7 @@ class State:
     paused_traders: dict[str, str] = field(default_factory=dict)  # jméno -> důvod
     daily_limit_notified: str = ""  # den, kdy už přišlo oznámení o denním limitu
     closed_mints: dict[str, float] = field(default_factory=dict)  # mint -> kdy jsme pozici uzavřeli
+    pending_buys: dict[str, dict] = field(default_factory=dict)  # podpis -> nepotvrzený nákup (live)
 
     @classmethod
     def load(cls, state_dir: str | Path, paper_start_sol: float) -> "State":
@@ -57,6 +71,7 @@ class State:
             paused_traders=raw.get("paused_traders", {}),
             daily_limit_notified=raw.get("daily_limit_notified", ""),
             closed_mints=raw.get("closed_mints", {}),
+            pending_buys=raw.get("pending_buys", {}),
         )
 
     def save(self) -> None:
@@ -74,6 +89,7 @@ class State:
                     "paused_traders": self.paused_traders,
                     "daily_limit_notified": self.daily_limit_notified,
                     "closed_mints": self.closed_mints,
+                    "pending_buys": self.pending_buys,
                 },
                 indent=2,
             )
@@ -82,7 +98,8 @@ class State:
 
     @property
     def invested_sol(self) -> float:
-        return sum(p.cost_sol for p in self.positions.values())
+        pending = sum(b.get("lamports", 0) for b in self.pending_buys.values()) / 1e9
+        return sum(p.cost_sol for p in self.positions.values()) + pending
 
     def score(self, trader: str) -> "TraderScore":
         return self.trader_stats.setdefault(trader, TraderScore())

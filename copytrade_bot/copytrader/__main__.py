@@ -36,6 +36,7 @@ def cmd_run(args) -> None:
     state = State.load(cfg.state_dir, cfg.paper_start_sol)
     if cfg.is_live:
         executor = LiveExecutor(cfg, jup, rpc)
+        executor.check_rpc()  # bez zůstatků tokenů (veřejné RPC) live nejde
         logging.warning("REŽIM LIVE – obchoduje se se skutečnými penězi z %s", executor.pubkey)
     else:
         executor = PaperExecutor(cfg, jup, state)
