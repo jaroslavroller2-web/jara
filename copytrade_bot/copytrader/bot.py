@@ -138,8 +138,10 @@ class CopyBot:
             raise SkipTrade(f"limit {cfg.max_open_positions} otevřených pozic")
         if self.state.invested_sol + cfg.buy_amount_sol > cfg.max_total_sol + 1e-9:
             raise SkipTrade(f"limit celkem {cfg.max_total_sol} SOL v pozicích")
-        if self.executor.available_sol() - cfg.buy_amount_sol < cfg.sol_reserve:
+        available = self.executor.available_sol()
+        if available - cfg.buy_amount_sol < cfg.sol_reserve:
             raise SkipTrade("málo SOL v peněžence")
+        self.check_drawdown(available)
 
         self.check_rug(signal)
         holders = self.check_holders(signal)
@@ -336,6 +338,7 @@ class CopyBot:
         if closed:
             self.state.positions.pop(pos.mint, None)
             self.remember_closed(pos.mint)
+            self.executor.after_close(pos.mint)
         self.record_pnl(pos.trader, pnl, closed, pos.realized_pnl_sol)
 
         log_trade(self.cfg.state_dir, {
@@ -472,6 +475,36 @@ class CopyBot:
     def today_pnl(self) -> float:
         return self.state.daily_pnl_sol.get(self.day(), 0.0)
 
+    def check_drawdown(self, available: float) -> None:
+        """Pojistka celého účtu: když kapitál (volné SOL + vložené v pozicích) klesne o víc
+        než max_drawdown_pct od startu, bot přestane kupovat. Prodeje běží dál."""
+        limit = self.cfg.max_drawdown_pct
+        equity = available + self.state.invested_sol
+        if self.state.start_equity is None:
+            self.state.start_equity = equity
+        if limit <= 0 or not self.state.start_equity:
+            return
+        drop = (1 - equity / self.state.start_equity) * 100
+        if drop >= limit:
+            if not self.state.drawdown_notified:
+                self.state.drawdown_notified = True
+                self.notifier.send(
+                    f"🧯 Pojistka: kapitál klesl o {drop:.0f} % ({self.state.start_equity:.3f} → {equity:.3f} SOL, "
+                    f"limit {limit:g} %). Nové nákupy zastaveny, prodeje běží. Než budeš pokračovat, "
+                    "zastav se a vyhodnoť to (python -m copytrader status). Pokračovat: python -m copytrader reset-equity"
+                )
+            raise SkipTrade(f"pojistka: kapitál klesl o {drop:.0f} % (limit {limit:g} %)")
+
+    def heartbeat(self) -> str:
+        """Pravidelná zpráva, že bot žije (na serveru jinak nepoznáš, že spadl)."""
+        s = self.state
+        msg = (f"💓 Bot běží ({self.cfg.mode}). Pozic {len(s.positions)}, vloženo {s.invested_sol:.3f} SOL. "
+               f"Dnes {self.today_pnl():+.3f} SOL, celkem {s.realized_pnl_sol:+.3f} SOL.")
+        if s.paused_traders:
+            msg += " Pozastavení: " + ", ".join(s.paused_traders) + "."
+        self.notifier.send(msg)
+        return msg
+
     def check_rug(self, signal: SwapSignal) -> None:
         if not self.cfg.rug_checks:
             return
@@ -555,6 +588,7 @@ class CopyBot:
                                    [t.wallet for t in self.traders], wake)
             watcher.start()
         last_exit_check = 0.0
+        last_heartbeat = self.now()
         while True:
             started = time.monotonic()
             wake.clear()
@@ -562,6 +596,9 @@ class CopyBot:
             if self.now() - last_exit_check >= cfg.exit_check_sec:
                 self.check_exits()
                 last_exit_check = self.now()
+            if cfg.heartbeat_hours > 0 and self.now() - last_heartbeat >= cfg.heartbeat_hours * 3600:
+                self.heartbeat()
+                last_heartbeat = self.now()
             # Dotazování běží vždy v pravidelném tempu, websocket nás jen probudí dřív.
             interval = min(cfg.poll_interval_sec, cfg.exit_check_sec)
             wake.wait(max(0.0, interval - (time.monotonic() - started)))

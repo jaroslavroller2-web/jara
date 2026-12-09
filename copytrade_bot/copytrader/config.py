@@ -52,6 +52,10 @@ class Config:
     trader_max_loss_sol: float = 0.3  # tradera, na jehož kopiích ztratíme tolik, pozastavit, 0 = vypnuto
     rebuy_cooldown_min: float = 240.0  # token, který jsme prodali, tolik minut znovu nekupovat, 0 = vypnuto
     quick_dump_sec: float = 60.0  # trader prodal do tolika s po našem nákupu a my prodělali = „prodej do kopírovačů“
+    max_drawdown_pct: float = 40.0  # kapitál klesl o tolik % od startu = nekupovat (pojistka), 0 = vypnuto
+    heartbeat_hours: float = 24.0  # jednou za tolik hodin poslat „bot běží“ se souhrnem, 0 = vypnuto
+    close_token_accounts: bool = True  # live: po prodeji zavřít prázdný token účet, vrátí ~0.002 SOL nájmu
+    paper_tx_cost_sol: float = 0.001  # papír: poplatek za každou transakci (priority fee), ať výsledky nejsou růžovější
     write_off_hours: float = 24.0  # token, který Jupiter tolik hodin neprodá (rug), odepsat jako ztrátu
     max_quick_dumps: int = 3  # tolik takových prodejů z posledních 10 kopií = tradera pozastavit, 0 = vypnuto
 

@@ -53,6 +53,8 @@ class State:
     daily_limit_notified: str = ""  # den, kdy už přišlo oznámení o denním limitu
     closed_mints: dict[str, float] = field(default_factory=dict)  # mint -> kdy jsme pozici uzavřeli
     pending_buys: dict[str, dict] = field(default_factory=dict)  # podpis -> nepotvrzený nákup (live)
+    start_equity: float | None = None  # kapitál při prvním nákupu (pro max_drawdown_pct)
+    drawdown_notified: bool = False
 
     @classmethod
     def load(cls, state_dir: str | Path, paper_start_sol: float) -> "State":
@@ -72,6 +74,8 @@ class State:
             daily_limit_notified=raw.get("daily_limit_notified", ""),
             closed_mints=raw.get("closed_mints", {}),
             pending_buys=raw.get("pending_buys", {}),
+            start_equity=raw.get("start_equity"),
+            drawdown_notified=raw.get("drawdown_notified", False),
         )
 
     def save(self) -> None:
@@ -90,6 +94,8 @@ class State:
                     "daily_limit_notified": self.daily_limit_notified,
                     "closed_mints": self.closed_mints,
                     "pending_buys": self.pending_buys,
+                    "start_equity": self.start_equity,
+                    "drawdown_notified": self.drawdown_notified,
                 },
                 indent=2,
             )

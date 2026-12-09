@@ -77,6 +77,8 @@ def make_bot(tmp_path, jup=None, dex=None, **cfg_overrides):
     # starší testy kupují pořád stejný token – ochrany proti tomu mají vlastní testy (test_guards.py)
     cfg_overrides.setdefault("rebuy_cooldown_min", 0)
     cfg_overrides.setdefault("max_quick_dumps", 0)
+    cfg_overrides.setdefault("paper_tx_cost_sol", 0)  # přesné P/L ve starších testech
+    cfg_overrides.setdefault("max_drawdown_pct", 0)
     cfg = Config(
         traders=[Trader("orangie", WALLET)],
         state_dir=str(tmp_path),

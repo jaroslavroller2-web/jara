@@ -221,6 +221,10 @@ Až budeš mít aspoň pár týdnů papírových výsledků a budou kladné:
 | `trader_max_loss_sol` | když kopie jednoho tradera ztratí tolik SOL, bot ho pozastaví (viz `status` a `unpause`) |
 | `rebuy_cooldown_min` | prodaný token tolik minut (výchozí 240) znovu nekupovat, ani když ho trader koupí znovu. Orangie sám přiznal, že ztrácí právě opakovaným nákupem coinu, na kterém už vydělal ([X](https://x.com/orangie/status/1841682922987831606)) |
 | `quick_dump_sec`, `max_quick_dumps` | když trader z naší kopie poprvé prodá do 60 s po našem nákupu a my na tom proděláme, je to „rychlý prodej“. 3 z posledních 10 kopií = bot ho pozastaví (může prodávat do kopírovačů, nebo je na kopírování moc rychlý). Počet je ve `status` ve sloupci „rychlé“ |
+| `max_drawdown_pct` | pojistka celého účtu: když kapitál (volné SOL + vložené v pozicích) klesne o tolik % od prvního nákupu (výchozí 40), bot přestane kupovat a ozve se. Prodeje běží dál. Pokračovat (nebo po vkladu/výběru): `python -m copytrader reset-equity` |
+| `heartbeat_hours` | jednou za tolik hodin (výchozí 24) zpráva „💓 Bot běží“ se souhrnem. Když nepřijde, bot nejede |
+| `close_token_accounts` | live: po prodeji celé pozice zavřít prázdný token účet. Vrátí ~0.002 SOL nájmu, u obchodu za 0.1 SOL je to ~2 % |
+| `paper_tx_cost_sol` | papír: kolik SOL odečíst za každou simulovanou transakci (poplatek sítě a priority fee, výchozí 0.001). Papírové výsledky pak nejsou lepší, než by byly naživo |
 | `x_max_results`, `x_lookback_min` | kontrola na X po nákupu (jen s `X_BEARER_TOKEN`): kolik příspěvků načíst (10–100) a za kolik minut zpět |
 
 ## Co používají profíci a co z toho bot umí
@@ -236,11 +240,29 @@ Až budeš mít aspoň pár týdnů papírových výsledků a budou kladné:
 | koncentrace držitelů (GMGN, Bubblemaps) | ano, `max_top10_holders_pct` (s Helius) |
 | vybrat vklad při 2x, stop loss, max. doba držení | ano, `take_profit_x`, `stop_loss_pct`, `max_hold_hours` |
 | denní limit ztráty, skóre traderů | ano, `max_daily_loss_sol`, `trader_max_loss_sol`, `status` |
+| pojistka celého účtu, heartbeat, vrácení nájmu token účtů | ano, `max_drawdown_pct`, `heartbeat_hours`, `close_token_accounts` |
 | nekupovat znovu po prodeji, odhalit tradera, který prodává do kopírovačů | ano, `rebuy_cooldown_min`, `max_quick_dumps` |
 | sociální signály z X | ano: odkaz na hledání v každém oznámení zdarma; s `X_BEARER_TOKEN` po nákupu i počet příspěvků, reakcí a autorů (~0,05 $ za kontrolu) |
 | žebříček traderů (Kolscan, GMGN) | ručně: vybereš na webu, přidáš `add-trader` (Kolscan automatizaci zakazuje) |
 | Geyser/gRPC stream, vlastní node, co-location | ne: stovky $ měsíčně, pro malý kapitál se nevyplatí |
 | bundly/snipe při spuštění tokenu | ne: to není kopírování, jiná (riskantní) hra |
+
+## Než dáš skutečné peníze
+
+Nezávislá kritika celého plánu je v [BUSINESS_REVIEW.md](BUSINESS_REVIEW.md) (anglicky).
+Hodnocení 2,5/10 jako způsob, jak vydělat: kopírování se zpožděním za traderem, kterého
+sledují tisíce lidí, má nejspíš záporné očekávání. Smysl to má hlavně jako levné učení.
+
+Doporučená pravidla odtud:
+- **Papír aspoň 8 týdnů a 150 uzavřených obchodů**, max. 2 tradeři, žádný, kdo drží méně než hodinu.
+- **Naživo jen když** papír vydělává po všech poplatcích aspoň +15 % na obchod v průměru, a to
+  i bez jednoho nejlepšího obchodu; průměrný vstup max. 5 % nad traderem.
+- **První ostrý test**: 0,05 SOL na obchod, max. 0,3 SOL v pozicích, 50 obchodů.
+- **Okamžitě skonči**, když peněženka klesne na 0,6 SOL, 2 týdny po sobě ztráta, nebo se naživo
+  děje něco nevysvětlitelného (chybějící prodej, dvojitý nákup).
+- **Nikdy nedoplňuj** peníze ani nezvyšuj sázku v prvních 3 měsících.
+- **Daně (ČR)**: osvobození do 100 000 Kč se počítá z hrubých příjmů z převodů, ne ze zisku, a
+  swapy krypto↔krypto se nejspíš počítají taky. `state/trades.csv` si schovej a ověř s daňovým poradcem.
 
 ## Na co si dát pozor
 

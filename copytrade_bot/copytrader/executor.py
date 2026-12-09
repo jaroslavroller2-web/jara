@@ -134,6 +134,9 @@ class BaseExecutor:
         """Nepotvrzený nákup: Fill = nakonec prošel, None = neprošel, PendingTx = pořád nevíme."""
         return None
 
+    def after_close(self, mint: str) -> None:
+        """Pozice je celá prodaná (live: zavřít prázdný token účet)."""
+
     def resolve_pending_sell(self, position: Position) -> Fill | None:
         return None
 
@@ -172,7 +175,8 @@ class PaperExecutor(BaseExecutor):
                 raise SkipTrade(f"není cena (Jupiter: {exc})") from exc
             log.warning("Jupiter nedostupný, simuluji cenou tradera: %s", exc)
             fill = Fill(int(sol / price * 10**signal.decimals), sol, "trader")
-        self.state.paper_sol_balance -= sol
+        fill.sol += self.cfg.paper_tx_cost_sol  # poplatek transakce jako naživo
+        self.state.paper_sol_balance -= fill.sol
         return fill
 
     def sell(self, position: Position, token_raw: int, signal: SwapSignal | None) -> Fill:
@@ -190,6 +194,7 @@ class PaperExecutor(BaseExecutor):
                 sol = position.cost_sol * token_raw / position.token_raw
                 fill = Fill(token_raw, sol, "cost")
             log.warning("Jupiter nedostupný, prodej simulován (%s): %s", fill.price_source, exc)
+        fill.sol = max(0.0, fill.sol - self.cfg.paper_tx_cost_sol)  # poplatek transakce jako naživo
         self.state.paper_sol_balance += fill.sol
         return fill
 
@@ -257,6 +262,45 @@ class LiveExecutor(BaseExecutor):
             log.warning("Potvrzení %s nejde zjistit: %s", sig[:12], exc)
             confirmed = False
         return sig, confirmed
+
+    def after_close(self, mint: str) -> None:
+        if self.cfg.close_token_accounts:  # na pozadí – další obchody na to nečekají
+            threading.Thread(target=self.close_empty_accounts, args=(mint,), daemon=True).start()
+
+    def close_empty_accounts(self, mint: str) -> int:
+        """Zavře prázdné token účty daného tokenu: vrátí nájem (~0.002 SOL za účet).
+
+        Při 0.1 SOL na obchod jsou to ~2 % každého obchodu. Vrací počet zavíraných účtů."""
+        from solders.hash import Hash
+        from solders.instruction import AccountMeta, Instruction
+        from solders.message import MessageV0
+        from solders.pubkey import Pubkey
+        from solders.transaction import VersionedTransaction
+
+        try:
+            res = self.rpc.call("getTokenAccountsByOwner", [
+                self.pubkey, {"mint": mint}, {"encoding": "jsonParsed", "commitment": "confirmed"}])
+            owner = Pubkey.from_string(self.pubkey)
+            ixs = []
+            for acc in (res or {}).get("value", []):
+                amount = acc["account"]["data"]["parsed"]["info"]["tokenAmount"]["amount"]
+                if int(amount) != 0:
+                    continue
+                ixs.append(Instruction(  # SPL Token CloseAccount (9): účet, kam nájem, vlastník
+                    Pubkey.from_string(acc["account"]["owner"]), bytes([9]),
+                    [AccountMeta(Pubkey.from_string(acc["pubkey"]), False, True),
+                     AccountMeta(owner, False, True), AccountMeta(owner, True, False)]))
+            if not ixs:
+                return 0
+            blockhash = self.rpc.call("getLatestBlockhash", [{"commitment": "confirmed"}])["value"]["blockhash"]
+            msg = MessageV0.try_compile(owner, ixs, [], Hash.from_string(blockhash))
+            tx = VersionedTransaction(msg, [self.keypair])
+            self.rpc.send_transaction(base64.b64encode(bytes(tx)).decode())
+            log.info("Zavírám %d prázdný token účet %s (vrácení nájmu)", len(ixs), mint[:6])
+            return len(ixs)
+        except Exception as exc:  # jen úspora, prodej už proběhl
+            log.warning("Token účet %s nešel zavřít: %s", mint[:6], exc)
+            return 0
 
     def _send_jito(self, signed_b64: str) -> None:
         """Pošle transakci i do Jito block engine (tip dostane validátor, který ji zařadí).

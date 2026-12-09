@@ -4,6 +4,7 @@
     python -m copytrader status           # pozice, zisk/ztráta, skóre traderů
     python -m copytrader unpause JMENO    # znovu kopírovat pozastaveného tradera
     python -m copytrader add-trader JMENO ADRESA [--x UCET]  # přidat tradera (např. z kolscan.io)
+    python -m copytrader reset-equity     # po vkladu/výběru nebo po vyhodnocení pojistky kapitálu
     python -m copytrader inspect WALLET   # ukáže poslední obchody peněženky (ověření)
     python -m copytrader stats            # kolik obchodů denně traderi dělají
 """
@@ -60,6 +61,10 @@ def cmd_status(args) -> None:
     if cfg.mode == "paper":
         print(f"Papírový zůstatek: {state.paper_sol_balance:.4f} SOL (start {cfg.paper_start_sol})")
     print(f"Realizovaný zisk/ztráta: {state.realized_pnl_sol:+.4f} SOL")
+    if state.pending_buys:
+        print(f"Nepotvrzené nákupy: {len(state.pending_buys)} (bot je ověřuje)")
+    if state.drawdown_notified:
+        print(f"POJISTKA KAPITÁLU AKTIVNÍ (start {state.start_equity:.3f} SOL) – nové nákupy stojí")
     today = state.daily_pnl_sol.get(datetime.now().strftime("%Y-%m-%d"), 0.0)
     limit = f" (denní limit -{cfg.max_daily_loss_sol} SOL)" if cfg.max_daily_loss_sol > 0 else ""
     print(f"Dnes: {today:+.4f} SOL{limit}")
@@ -150,6 +155,14 @@ def add_trader_text(text: str, entry: dict) -> str:
     item = [f"{pad}- {k}: {json.dumps(v, ensure_ascii=False)}" if n == 0 else f"{pad}  {k}: {json.dumps(v, ensure_ascii=False)}"
             for n, (k, v) in enumerate(entry.items())]
     return "\n".join(lines[:end] + item + lines[end:]) + "\n"
+
+
+def cmd_reset_equity(args) -> None:
+    cfg = load_config(args.config)
+    state = State.load(cfg.state_dir, cfg.paper_start_sol)
+    state.start_equity, state.drawdown_notified = None, False
+    state.save()
+    print("Pojistka kapitálu se počítá znovu od dalšího nákupu (např. po vkladu nebo výběru). Spusť bota.")
 
 
 def cmd_add_trader(args) -> None:
@@ -278,6 +291,8 @@ def main(argv: list[str] | None = None) -> None:
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("run", help="spustit bota").set_defaults(func=cmd_run)
     sub.add_parser("status", help="pozice a zisk/ztráta").set_defaults(func=cmd_status)
+    re_ = sub.add_parser("reset-equity", help="pojistku kapitálu (max_drawdown_pct) počítat znovu od teď")
+    re_.set_defaults(func=cmd_reset_equity)
     ad = sub.add_parser("add-trader", help="přidat tradera (adresu z kolscan.io apod.) do config.yaml")
     ad.add_argument("name")
     ad.add_argument("wallet")
