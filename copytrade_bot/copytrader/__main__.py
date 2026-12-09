@@ -5,6 +5,8 @@
     python -m copytrader unpause JMENO    # znovu kopírovat pozastaveného tradera
     python -m copytrader add-trader JMENO ADRESA [--x UCET]  # přidat tradera (např. z kolscan.io)
     python -m copytrader reset-equity     # po vkladu/výběru nebo po vyhodnocení pojistky kapitálu
+    python -m copytrader halt [DŮVOD]     # zastavit nové nákupy (prodeje běží dál)
+    python -m copytrader resume           # znovu povolit nákupy po halt
     python -m copytrader risk [ADRESA]    # % účtu na obchod, risk/reward, kde trader seká ztráty
     python -m copytrader inspect WALLET   # ukáže poslední obchody peněženky (ověření)
     python -m copytrader stats            # kolik obchodů denně traderi dělají
@@ -26,14 +28,17 @@ from .xsignal import XClient
 from .executor import LiveExecutor, PaperExecutor, SkipTrade
 from .jupiter import Jupiter, JupiterError
 from .notify import Notifier
+from .redact import LOG_DATEFMT, LOG_FORMAT, install_log_redaction
 from .parser import LAMPORTS_PER_SOL, parse_swap
 from .rpc import SolanaRpc
-from .state import State
+from .state import State, acquire_lock
 from .stats import collect_signals, format_stats, summarize
 
 
 def cmd_run(args) -> None:
+    install_log_redaction()  # klíče z URL (Helius ?api-key=, Telegram) nesmí do logu
     cfg = load_config(args.config)
+    lock = acquire_lock(cfg.state_dir)  # druhý bot nad stejným stavem skončí hned tady
     rpc = SolanaRpc(cfg.rpc_url)
     jup = Jupiter(cfg.jupiter_url, cfg.jupiter_api_key)
     state = State.load(cfg.state_dir, cfg.paper_start_sol)
@@ -53,6 +58,9 @@ def cmd_run(args) -> None:
     except KeyboardInterrupt:
         state.save()
         print("\nUkončeno.")
+    finally:
+        if lock is not None:
+            lock.close()
 
 
 def cmd_status(args) -> None:
@@ -73,6 +81,8 @@ def cmd_status(args) -> None:
         print(f"Čeká na provedení botem: {', '.join(requests)}")
     if state.pending_buys:
         print(f"Nepotvrzené nákupy: {len(state.pending_buys)} (bot je ověřuje)")
+    if state.halted:
+        print(f"NÁKUPY ZASTAVENY: {state.halted} – prodeje běží. Pokračovat: python -m copytrader resume")
     if state.drawdown_notified:
         print(f"POJISTKA KAPITÁLU AKTIVNÍ (start {state.start_equity:.3f} SOL) – nové nákupy stojí")
     today = state.daily_pnl_sol.get(datetime.now().strftime("%Y-%m-%d"), 0.0)
@@ -188,6 +198,21 @@ def cmd_reset_equity(args) -> None:
     write_request(cfg, "reset-equity")
     print("Pojistka kapitálu se bude počítat znovu od dalšího nákupu (např. po vkladu nebo výběru). "
           "Bot to provede do pár sekund (když neběží, hned po spuštění). Přijde oznámení.")
+
+
+def cmd_halt(args) -> None:
+    cfg = load_config(args.config)
+    reason = " ".join(args.reason).strip() or "ručně (příkaz halt)"
+    write_request(cfg, "halt", reason=reason)
+    print(f"Nákupy se zastaví ({reason}) – bot to provede do pár sekund (když neběží, hned po spuštění). "
+          "Prodeje a výstupy běží dál. Pokračovat: python -m copytrader resume")
+
+
+def cmd_resume(args) -> None:
+    cfg = load_config(args.config)
+    write_request(cfg, "resume")
+    print("Nákupy se znovu povolí – bot to provede do pár sekund (když neběží, hned po spuštění). "
+          "Přijde oznámení.")
 
 
 def cmd_add_trader(args) -> None:
@@ -323,9 +348,8 @@ def cmd_risk(args) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S"
-    )
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, datefmt=LOG_DATEFMT)
+    install_log_redaction()
     p = argparse.ArgumentParser(prog="copytrader", description="Kopírování Solana memecoin traderů")
     p.add_argument("--config", default="config.yaml")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -333,6 +357,10 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("status", help="pozice a zisk/ztráta").set_defaults(func=cmd_status)
     re_ = sub.add_parser("reset-equity", help="pojistku kapitálu (max_drawdown_pct) počítat znovu od teď")
     re_.set_defaults(func=cmd_reset_equity)
+    ha = sub.add_parser("halt", help="zastavit nové nákupy (prodeje běží dál, vydrží restart)")
+    ha.add_argument("reason", nargs="*", help="důvod (uvidíš ho ve status a v oznámení)")
+    ha.set_defaults(func=cmd_halt)
+    sub.add_parser("resume", help="znovu povolit nákupy po halt").set_defaults(func=cmd_resume)
     ad = sub.add_parser("add-trader", help="přidat tradera (adresu z kolscan.io apod.) do config.yaml")
     ad.add_argument("name")
     ad.add_argument("wallet")

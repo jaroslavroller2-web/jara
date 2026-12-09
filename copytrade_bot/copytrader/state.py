@@ -3,9 +3,27 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
+import os
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
+
+log = logging.getLogger("copytrader")
+
+
+class StateCorrupt(Exception):
+    """state.json nejde přečíst (poškozený nebo nečekaný tvar)."""
+
+
+def _known(cls, data: dict, what: str, unknown: set[str]) -> dict:
+    """Jen položky, které dataclass zná. Neznámé (novější verze bota, návrat ke starší)
+    se zapíšou do `unknown` a ignorují – jinak by Position(**p) start shodil."""
+    if not isinstance(data, dict):
+        raise StateCorrupt(f"{what}: čekal jsem objekt, je tam {type(data).__name__}")
+    names = {f.name for f in fields(cls)}
+    unknown.update(f"{what}.{k}" for k in data if k not in names)
+    return {k: v for k, v in data.items() if k in names}
 
 
 @dataclass
@@ -64,21 +82,73 @@ class State:
     start_equity: float | None = None  # kapitál při prvním nákupu (pro max_drawdown_pct)
     drawdown_notified: bool = False
     applied_requests: list[str] = field(default_factory=list)  # id provedených požadavků z příkazové řádky
+    halted: str | None = None  # nákupy zastavené (příkaz halt / pojistka), prodeje běží dál
+    # Neukládá se: state.json byl poškozený a načetla se záloha – bot to po startu jednou oznámí.
+    recovery_note: str = field(default="", compare=False)
+    _rotate_backup: bool = field(default=True, repr=False, compare=False)
+
+    @property
+    def backup_path(self) -> Path:
+        return self.path.with_name(self.path.name + ".bak")
 
     @classmethod
     def load(cls, state_dir: str | Path, paper_start_sol: float) -> "State":
+        """Načte state.json. Když je poškozený (nebo chybí a záloha ne), vezme state.json.bak
+        a zapíše to do recovery_note. Když nejde ani záloha, bot nespustí: s prázdným stavem
+        by zapomněl otevřené pozice a nepotvrzené transakce."""
         path = Path(state_dir) / "state.json"
-        if not path.exists():
+        backup = path.with_name(path.name + ".bak")
+        if not path.exists() and not backup.exists():
             return cls(path=path, paper_sol_balance=paper_start_sol)
-        raw = json.loads(path.read_text())
+        problem = "state.json chybí"
+        if path.exists():
+            try:
+                return cls._parse(path, path.read_text(), paper_start_sol)
+            except (OSError, ValueError, TypeError, AttributeError, StateCorrupt) as exc:
+                problem = f"state.json je poškozený ({str(exc)[:200]})"
+                log.error("%s", problem)
+        if not backup.exists():
+            raise SystemExit(
+                f"{problem} a záloha {backup} neexistuje. Bot nespouštím – s prázdným stavem by zapomněl "
+                "otevřené pozice a nepotvrzené transakce. Oprav soubor ručně, nebo ho přejmenuj "
+                "(pak bot začne od nuly – otevřené pozice zkontroluj a prodej v peněžence)."
+            )
+        try:
+            state = cls._parse(path, backup.read_text(), paper_start_sol)
+        except (OSError, ValueError, TypeError, AttributeError, StateCorrupt) as exc:
+            raise SystemExit(
+                f"{problem} a záloha {backup.name} taky nejde přečíst ({str(exc)[:200]}). Bot nespouštím – "
+                "s prázdným stavem by zapomněl otevřené pozice a nepotvrzené transakce. Oprav jeden ze "
+                "souborů ručně, nebo oba přejmenuj (pak bot začne od nuly – otevřené pozice zkontroluj "
+                "a prodej v peněžence)."
+            ) from exc
+        state._rotate_backup = False  # poškozený soubor nesmí přepsat dobrou zálohu
+        state.recovery_note = (f"⚠️ {problem}, načetl jsem zálohu {backup.name}. Poslední změna před "
+                               "výpadkem může chybět – zkontroluj pozice (python -m copytrader status) a peněženku.")
+        log.warning("%s", state.recovery_note)
+        return state
+
+    @classmethod
+    def _parse(cls, path: Path, text: str, paper_start_sol: float) -> "State":
+        raw = json.loads(text)
+        if not isinstance(raw, dict):
+            raise StateCorrupt("čekal jsem objekt")
+        unknown: set[str] = set()
+        positions = {m: Position(**_known(Position, p, "positions", unknown))
+                     for m, p in (raw.get("positions") or {}).items()}
+        stats = {n: TraderScore(**_known(TraderScore, s, "trader_stats", unknown))
+                 for n, s in (raw.get("trader_stats") or {}).items()}
+        if unknown:
+            log.warning("state.json: neznámé položky ignoruji (jiná verze bota?): %s", ", ".join(sorted(unknown)))
+        halted = raw.get("halted")
         return cls(
             path=path,
             last_signatures=raw.get("last_signatures", {}),
-            positions={m: Position(**p) for m, p in raw.get("positions", {}).items()},
+            positions=positions,
             paper_sol_balance=raw.get("paper_sol_balance", paper_start_sol),
             realized_pnl_sol=raw.get("realized_pnl_sol", 0.0),
             daily_pnl_sol=raw.get("daily_pnl_sol", {}),
-            trader_stats={n: TraderScore(**s) for n, s in raw.get("trader_stats", {}).items()},
+            trader_stats=stats,
             paused_traders=raw.get("paused_traders", {}),
             daily_limit_notified=raw.get("daily_limit_notified", ""),
             closed_mints=raw.get("closed_mints", {}),
@@ -86,32 +156,41 @@ class State:
             start_equity=raw.get("start_equity"),
             drawdown_notified=raw.get("drawdown_notified", False),
             applied_requests=raw.get("applied_requests", []),
+            halted=str(halted) if halted else None,
         )
 
     def save(self) -> None:
+        """Zápis přes dočasný soubor (nikdy napůl zapsaný state.json); předchozí verze
+        zůstane jako state.json.bak pro případ, že by se poslední zápis poškodil."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps(
-                {
-                    "last_signatures": self.last_signatures,
-                    "positions": {m: asdict(p) for m, p in self.positions.items()},
-                    "paper_sol_balance": self.paper_sol_balance,
-                    "realized_pnl_sol": self.realized_pnl_sol,
-                    "daily_pnl_sol": self.daily_pnl_sol,
-                    "trader_stats": {n: asdict(s) for n, s in self.trader_stats.items()},
-                    "paused_traders": self.paused_traders,
-                    "daily_limit_notified": self.daily_limit_notified,
-                    "closed_mints": self.closed_mints,
-                    "pending_buys": self.pending_buys,
-                    "start_equity": self.start_equity,
-                    "drawdown_notified": self.drawdown_notified,
-                    "applied_requests": self.applied_requests,
-                },
-                indent=2,
-            )
+        data = json.dumps(
+            {
+                "last_signatures": self.last_signatures,
+                "positions": {m: asdict(p) for m, p in self.positions.items()},
+                "paper_sol_balance": self.paper_sol_balance,
+                "realized_pnl_sol": self.realized_pnl_sol,
+                "daily_pnl_sol": self.daily_pnl_sol,
+                "trader_stats": {n: asdict(s) for n, s in self.trader_stats.items()},
+                "paused_traders": self.paused_traders,
+                "daily_limit_notified": self.daily_limit_notified,
+                "closed_mints": self.closed_mints,
+                "pending_buys": self.pending_buys,
+                "start_equity": self.start_equity,
+                "drawdown_notified": self.drawdown_notified,
+                "applied_requests": self.applied_requests,
+                "halted": self.halted,
+            },
+            indent=2,
         )
-        tmp.replace(self.path)
+        with open(tmp, "w") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())  # po výpadku proudu nesmí zůstat prázdný soubor
+        if self._rotate_backup and self.path.exists():
+            os.replace(self.path, self.backup_path)
+        os.replace(tmp, self.path)
+        self._rotate_backup = True
 
     @property
     def invested_sol(self) -> float:
@@ -160,6 +239,36 @@ class TraderScore:
     @property
     def winrate(self) -> float | None:
         return self.wins / self.closed if self.closed else None
+
+
+def acquire_lock(state_dir: str | Path):
+    """Zámek proti dvěma běžícím botům nad stejným stavem (přepisovali by si pozice,
+    naživo by kupovali dvakrát). Vrací otevřený soubor – musí zůstat otevřený, dokud bot
+    běží; po skončení procesu (i pádu) ho systém uvolní sám. Bez fcntl (Windows) None."""
+    try:
+        import fcntl
+    except ImportError:
+        log.warning("Zámek proti dvojímu spuštění tu nejde (chybí fcntl) – nespouštěj bota dvakrát")
+        return None
+    path = Path(state_dir) / "bot.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(path, "a+")
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.seek(0)
+        other = f.read().strip()
+        f.close()
+        raise SystemExit(
+            f"Bot už běží{f' (PID {other})' if other else ''} – {path} je zamčený. Dva boty nad stejným "
+            "stavem by si přepisovaly pozice a naživo kupovaly dvakrát. Zastav ten první "
+            "(Ctrl+C, na serveru systemctl stop copytrader), nebo použij jiný state_dir."
+        )
+    f.seek(0)
+    f.truncate()
+    f.write(str(os.getpid()))
+    f.flush()
+    return f
 
 
 TRADE_FIELDS = [

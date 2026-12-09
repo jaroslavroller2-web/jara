@@ -89,6 +89,9 @@ class Config:
     jupiter_api_key: str | None = None
     x_bearer_token: str | None = None
 
+    # Které položky config.yaml výslovně nastavuje (pro upozornění na odvážnější nastavení)
+    explicit_keys: frozenset = field(default_factory=frozenset, repr=False)
+
     @property
     def is_live(self) -> bool:
         return self.mode == "live"
@@ -120,12 +123,12 @@ def load_config(path: str | Path = "config.yaml") -> Config:
                x=str(t["x"]).lstrip("@") if t.get("x") not in (None, "", False) else None)
         for t in raw.pop("traders", []) or []
     ]
-    known = set(Config.__dataclass_fields__)
+    known = set(Config.__dataclass_fields__) - {"explicit_keys"}
     unknown = set(raw) - known
     if unknown:
         raise SystemExit(f"Neznámé položky v {path}: {', '.join(sorted(unknown))}")
 
-    cfg = Config(**raw, traders=traders)
+    cfg = Config(**raw, traders=traders, explicit_keys=frozenset(raw))
     cfg.rpc_url = os.environ.get("RPC_URL") or cfg.rpc_url  # prázdné RPC_URL= v .env = výchozí
     cfg.private_key = os.environ.get("SOLANA_PRIVATE_KEY") or None
     cfg.telegram_token = os.environ.get("TELEGRAM_BOT_TOKEN") or None
@@ -158,3 +161,35 @@ def load_config(path: str | Path = "config.yaml") -> Config:
     if not any(t.enabled for t in cfg.traders):
         raise SystemExit("V config.yaml není žádný zapnutý trader")
     return cfg
+
+
+# Pojistky, u kterých bot upozorní, když je config.yaml výslovně nastaví odvážněji než výchozí.
+# "up" = vyšší číslo je riskantnější, "down" = nižší; u "up" je 0 navíc „vypnuto“.
+RISK_KEYS = {
+    "position_pct": "up",
+    "max_total_pct": "up",
+    "max_open_positions": "up",
+    "max_daily_loss_sol": "up",
+    "trader_max_loss_sol": "up",
+    "sol_reserve": "down",
+    "min_buy_sol": "down",
+}
+
+
+def risky_settings(cfg: Config) -> list[str]:
+    """Položky, které config.yaml výslovně nastavuje odvážněji než výchozí hodnoty.
+    Co v configu chybí (platí výchozí), se nehlásí."""
+    out = []
+    for key, direction in RISK_KEYS.items():
+        if key not in cfg.explicit_keys:
+            continue
+        value, default = getattr(cfg, key), Config.__dataclass_fields__[key].default
+        if direction == "up" and default > 0 and value <= 0:
+            out.append(f"{key} {value:g} (vypnuto, doporučeno {default:g})")
+        elif (direction == "up" and value > default) or (direction == "down" and value < default):
+            out.append(f"{key} {value:g} (doporučeno {default:g})")
+    default_paper = Config.__dataclass_fields__["paper_start_sol"].default
+    if not cfg.is_live and "paper_start_sol" in cfg.explicit_keys and cfg.paper_start_sol != default_paper:
+        out.append(f"paper_start_sol {cfg.paper_start_sol:g} (doporučeno {default_paper:g} – stejně jako "
+                   "skutečný účet, jinak papír kupuje jinými částkami než naživo)")
+    return out

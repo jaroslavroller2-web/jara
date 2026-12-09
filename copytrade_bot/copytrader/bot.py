@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from .config import Config, Trader
+from .config import Config, Trader, risky_settings
 from .dexscreener import DexScreener, DexScreenerError
 from .executor import PendingTx, Unsellable, BaseExecutor, SkipTrade, SwapFailed
 from .notify import Notifier
@@ -154,6 +154,9 @@ class CopyBot:
             f"X: https://x.com/search?q={signal.mint}&f=live{x_profile}"
         )
 
+        if self.state.halted:
+            raise SkipTrade(f"nákupy jsou zastavené ({self.state.halted}), "
+                            "pokračovat: python -m copytrader resume")
         if trader.name in self.state.paused_traders:
             raise SkipTrade(f"trader je pozastavený ({self.state.paused_traders[trader.name]})")
         if cfg.max_daily_loss_sol > 0 and self.today_pnl() <= -cfg.max_daily_loss_sol:
@@ -646,8 +649,36 @@ class CopyBot:
                f"Dnes {self.today_pnl():+.3f} SOL, celkem {s.realized_pnl_sol:+.3f} SOL.")
         if s.paused_traders:
             msg += " Pozastavení: " + ", ".join(s.paused_traders) + "."
+        if s.halted:
+            msg += f" Nákupy zastavené: {s.halted}."
         self.notifier.send(msg)
         return msg
+
+    def halt(self, reason: str) -> bool:
+        """Zastaví nové nákupy (prodeje a výstupy běží dál). Vydrží restart, zruší ho až
+        `python -m copytrader resume`. Vrací False, když už zastavené bylo."""
+        if self.state.halted:
+            return False
+        self.state.halted = reason or "ručně"
+        self.state.save()
+        self.notifier.send(f"⛔ Nákupy zastaveny: {self.state.halted}. Prodeje a výstupy běží dál. "
+                           "Pokračovat: python -m copytrader resume")
+        return True
+
+    def startup_notices(self) -> list[str]:
+        """Upozornění při startu: obnova stavu ze zálohy, zastavené nákupy, odvážné nastavení."""
+        notes = []
+        if self.state.recovery_note:
+            notes.append(self.state.recovery_note)
+            self.state.recovery_note = ""  # jen jednou
+        if self.state.halted:
+            notes.append(f"⛔ Nákupy jsou zastavené ({self.state.halted}), prodeje běží. "
+                         "Pokračovat: python -m copytrader resume")
+        risky = risky_settings(self.cfg)
+        if risky:
+            notes.append("⚠️ Tvoje nastavení je odvážnější než doporučené: " + ", ".join(risky)
+                         + ". Viz config.example.yaml a README (Velikost pozic).")
+        return notes
 
     def check_rug(self, signal: SwapSignal) -> None:
         if not self.cfg.rug_checks:
@@ -724,6 +755,8 @@ class CopyBot:
         self.notifier.send(
             f"🤖 Copytrader běží ({cfg.mode.upper()}) – sleduji: {names}. {self.sizing_text()}"
         )
+        for note in self.startup_notices():
+            self.notifier.send(note)
         wake = threading.Event()
         watcher = None
         if cfg.use_websocket:
@@ -763,7 +796,7 @@ class CopyBot:
         self.notifier.send("⏹️ Bot zastaven (vše uloženo).")
 
     def apply_requests(self) -> None:
-        """Příkazy z příkazové řádky (unpause, reset-equity) se zapíšou jako soubor do
+        """Příkazy z příkazové řádky (unpause, reset-equity, halt, resume) se zapíšou jako soubor do
         state/requests a provede je běžící bot – kdyby stav měnil přímo příkaz, bot by ho
         při dalším uložení přepsal zpět. Každý požadavek má id a provede se jen jednou,
         i když soubor nejde smazat."""
@@ -788,6 +821,15 @@ class CopyBot:
                 if action == "reset-equity":
                     self.state.start_equity, self.state.drawdown_notified = None, False
                     self.notifier.send("🔁 Pojistka kapitálu resetována – počítá se znovu od dalšího nákupu.")
+                elif action == "halt":
+                    if not self.halt(str(req.get("reason") or "ručně (příkaz halt)")):
+                        self.notifier.send(f"⛔ Nákupy už jsou zastavené ({self.state.halted}).")
+                elif action == "resume":
+                    if self.state.halted:
+                        was, self.state.halted = self.state.halted, None
+                        self.notifier.send(f"▶️ Nákupy znovu povolené (byly zastavené: {was}).")
+                    else:
+                        self.notifier.send("▶️ Nákupy nebyly zastavené, není co obnovit.")
                 elif action == "unpause":
                     trader = str(req.get("trader", ""))
                     if self.state.unpause(trader):

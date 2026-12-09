@@ -73,6 +73,20 @@ python -m copytrader unpause orangie
 Běžící bot to převezme do pár sekund a pošle oznámení (když neběží, hned po spuštění).
 Limit ztráty se pak počítá od nuly, historie zůstane.
 
+Zastavit nové nákupy (třeba když se děje něco nevysvětlitelného) a zase je povolit:
+
+```bash
+python -m copytrader halt prověřuji dvojitý nákup
+```
+
+```bash
+python -m copytrader resume
+```
+
+Důvod je nepovinný. Prodeje, take profit a stop loss běží dál. Zastavení vydrží restart,
+`status` a denní „💓 Bot běží“ ho ukazují. Stejně jako `unpause` to provede běžící bot do pár
+sekund (když neběží, hned po spuštění) a pošle oznámení.
+
 Všechny obchody se zapisují do `state/trades.csv`, otevírá se v Excelu.
 
 Kolik obchodů traderi dělají (nákupy denně, velikosti, doba držení):
@@ -144,6 +158,24 @@ nebo se server restartuje, systemd ho za 10 s spustí znovu. Každý den pošle 
 Restart je bezpečný i uprostřed obchodu: každou transakci si bot zapíše do `state/state.json`
 ještě před odesláním. Po startu ji dohledá na blockchainu – nekoupí podruhé a prodej
 nezaúčtuje jako ztrátu. Při `systemctl stop` nejdřív dokončí rozdělaný obchod (max. 3 min).
+
+Další pojistky stavu:
+- **Záloha stavu.** Předchozí verze `state.json` zůstává jako `state/state.json.bak`. Když je
+  `state.json` poškozený (výpadek proudu, plný disk), bot načte zálohu a po startu napíše
+  „⚠️ … načetl jsem zálohu“. Když nejde přečíst ani záloha, bot se nespustí: s prázdným stavem
+  by zapomněl otevřené pozice. Položky, které tahle verze nezná (návrat ke starší verzi),
+  se ignorují a zapíšou do logu.
+- **Jen jeden bot.** `run` si zamkne `state/bot.lock`. Druhé spuštění nad stejným `state/`
+  (třeba na Macu, když už běží služba) hned skončí s hláškou „Bot už běží“.
+- **Žádné klíče v logu ani na Telegramu.** Chybové hlášky obsahují URL i s klíčem (Helius
+  `?api-key=…`, token Telegram bota). Bot je před zápisem do logu i před odesláním skryje,
+  stejně jako hodnoty `SOLANA_PRIVATE_KEY`, `TELEGRAM_BOT_TOKEN`, `JUPITER_API_KEY`
+  a `X_BEARER_TOKEN` a dlouhé base58 řetězce (privátní klíč; z podpisu transakce zůstane začátek).
+- **Odvážné nastavení.** Když `config.yaml` výslovně nastaví pojistky riskantněji než výchozí
+  hodnoty (`position_pct`, `max_total_pct`, `max_open_positions`, `sol_reserve`,
+  `max_daily_loss_sol`, `trader_max_loss_sol`, `min_buy_sol`, v papíru i `paper_start_sol`),
+  bot je při startu vypíše jednou zprávou „⚠️ Tvoje nastavení je odvážnější než doporučené: …“.
+  Co v configu chybí, platí výchozí a nehlásí se.
 
 ## Ověření peněženek (stav 9. 12. 2026)
 
@@ -354,7 +386,8 @@ Doporučená pravidla odtud:
 - **První ostrý test**: 0,05 SOL na obchod, max. 0,3 SOL v pozicích, 50 obchodů – to je přesně
   výchozí nastavení pro účet 1 SOL (`position_pct: 5`, `max_total_pct: 30`).
 - **Okamžitě skonči**, když peněženka klesne na 0,6 SOL, 2 týdny po sobě ztráta, nebo se naživo
-  děje něco nevysvětlitelného (chybějící prodej, dvojitý nákup).
+  děje něco nevysvětlitelného (chybějící prodej, dvojitý nákup). Nové nákupy zastaví
+  `python -m copytrader halt DŮVOD`, otevřené pozice bot dál prodává.
 - **Nikdy nedoplňuj** peníze ani nezvyšuj sázku v prvních 3 měsících.
 - **Daně (ČR)**: osvobození do 100 000 Kč se počítá z hrubých příjmů z převodů, ne ze zisku, a
   swapy krypto↔krypto se nejspíš počítají taky. `state/trades.csv` si schovej a ověř s daňovým poradcem.

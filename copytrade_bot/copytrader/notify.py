@@ -5,6 +5,8 @@ import logging
 
 import requests
 
+from .redact import redact
+
 log = logging.getLogger("copytrader")
 
 
@@ -14,6 +16,7 @@ class Notifier:
         self.chat_id = telegram_chat_id
 
     def send(self, text: str) -> None:
+        text = redact(text)  # chyby z RPC můžou obsahovat URL s klíčem
         log.info(text)
         if not (self.token and self.chat_id):
             return
@@ -24,4 +27,4 @@ class Notifier:
                 timeout=10,
             )
         except requests.RequestException as exc:
-            log.warning("Telegram oznámení se nepovedlo: %s", exc)
+            log.warning("Telegram oznámení se nepovedlo: %s", redact(exc))  # URL obsahuje token bota

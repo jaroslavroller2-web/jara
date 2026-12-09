@@ -28,6 +28,7 @@ priority_fee_lamports: 100000 # pevný poplatek pro mode fixed (0.0001 SOL)
 jito_tip_lamports: 500000     # tip pro mode jito (0.0005 SOL), transakce jde i přes Jito block engine
 
 # --- Řízení rizika ---
+# Když tyhle pojistky nastavíš odvážněji než tady, bot to při každém startu jednou připomene.
 max_open_positions: 5         # max. počet současně držených tokenů
 max_total_pct: 30             # v pozicích max 30 % účtu, aspoň 70 % je vždy v SOL. 0 = vypnuto
 max_total_sol: 1.0            # a nikdy víc než 1 SOL v pozicích celkem
