@@ -148,6 +148,7 @@ Až budeš mít aspoň pár týdnů papírových výsledků a budou kladné:
 | `max_copy_delay_sec` | starší obchod už nekopírovat, cena mezitím mohla vyletět |
 | `max_price_impact_pct` | nekupovat, když by náš nákup moc pohnul cenou (mrtvá likvidita) |
 | `max_entry_premium_pct` | nekupovat, když je cena už o víc % výš, než za kolik koupil trader (zbytek jeho růstu už je pryč). U traderů platících USDC se přepočítá přes cenu SOL |
+| `min_liquidity_usd` | nekupovat token, který má podle DEX Screeneru v poolech méně než tolik $ (výchozí 10 000). Malá likvidita = při prodeji ztratíš hodně na skluzu, nebo pool někdo vytáhne. Tokeny ještě na pump.fun bonding curve se nekontrolují (křivka je vždy vykoupí). Když DEX Screener nejde nebo token nezná, nákup projde a chrání ho `max_price_impact_pct`. 0 = vypnuto |
 | `slippage_bps` | povolený skluz, 1500 = 15 % |
 | `max_open_positions`, `max_total_sol` | strop na počet pozic a na celkem vložené SOL |
 | `sol_reserve` | kolik SOL nechat vždy na poplatky |

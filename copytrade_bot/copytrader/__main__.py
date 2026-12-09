@@ -14,6 +14,7 @@ from datetime import datetime
 
 from .bot import CopyBot, short
 from .config import load_config
+from .dexscreener import DexScreener
 from .executor import LiveExecutor, PaperExecutor
 from .jupiter import Jupiter, JupiterError
 from .notify import Notifier
@@ -33,7 +34,10 @@ def cmd_run(args) -> None:
         logging.warning("REŽIM LIVE – obchoduje se se skutečnými penězi z %s", executor.pubkey)
     else:
         executor = PaperExecutor(cfg, jup, state)
-    bot = CopyBot(cfg, rpc, executor, state, Notifier(cfg.telegram_token, cfg.telegram_chat_id))
+    bot = CopyBot(
+        cfg, rpc, executor, state, Notifier(cfg.telegram_token, cfg.telegram_chat_id),
+        dex=DexScreener(cfg.dexscreener_url),
+    )
     try:
         bot.run_forever()
     except KeyboardInterrupt:

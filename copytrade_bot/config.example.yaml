@@ -13,6 +13,7 @@ min_trader_buy_sol: 0.5       # kopírovat jen nákupy, kde trader dal aspoň to
 max_copy_delay_sec: 60        # starší obchod už nekopírovat (cena mezitím mohla vyletět)
 max_price_impact_pct: 25      # nekupovat, když by náš nákup pohnul cenou víc než o tolik %
 max_entry_premium_pct: 30     # nekupovat, když je cena už o víc než tolik % výš, než za kolik koupil trader
+min_liquidity_usd: 10000     # nekupovat token, který má v poolu méně než $10k (DEX Screener). 0 = vypnuto. Bonding curve (pump.fun) se nekontroluje
 slippage_bps: 1500            # povolený skluz 15 % (memecoiny jsou divoké)
 priority_fee_lamports: 100000 # priority fee 0.0001 SOL, aby transakce prošla rychle (jen live)
 

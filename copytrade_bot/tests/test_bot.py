@@ -59,7 +59,7 @@ class Silent:
         self.messages.append(text)
 
 
-def make_bot(tmp_path, jup=None, **cfg_overrides):
+def make_bot(tmp_path, jup=None, dex=None, **cfg_overrides):
     cfg = Config(
         traders=[Trader("orangie", WALLET)],
         state_dir=str(tmp_path),
@@ -71,7 +71,7 @@ def make_bot(tmp_path, jup=None, **cfg_overrides):
     state = State.load(tmp_path, cfg.paper_start_sol)
     jup = jup or FakeJupiter()
     notifier = Silent()
-    bot = CopyBot(cfg, rpc, PaperExecutor(cfg, jup, state), state, notifier, now=lambda: NOW)
+    bot = CopyBot(cfg, rpc, PaperExecutor(cfg, jup, state), state, notifier, now=lambda: NOW, dex=dex)
     rpc.add(sell_tx(10, 10, 0.01, sig="old"))  # stará historie – nesmí se kopírovat
     bot.poll_once()
     return bot, rpc, state, jup, notifier

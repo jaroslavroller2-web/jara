@@ -20,6 +20,7 @@ class Config:
     mode: str = "paper"  # "paper" = jen simulace, "live" = skutečné peníze
     rpc_url: str = "https://solana-rpc.publicnode.com"
     jupiter_url: str = "https://lite-api.jup.ag/swap/v1"
+    dexscreener_url: str = "https://api.dexscreener.com"
     poll_interval_sec: float = 2.0
 
     # Velikost a filtry nákupů
@@ -28,6 +29,7 @@ class Config:
     max_copy_delay_sec: float = 60.0
     max_price_impact_pct: float = 25.0
     max_entry_premium_pct: float = 30.0  # o kolik % dráž než trader ještě kupovat
+    min_liquidity_usd: float = 10_000.0  # likvidita poolu podle DEX Screeneru, 0 = nekontrolovat
     slippage_bps: int = 1500
     priority_fee_lamports: int = 100_000
 

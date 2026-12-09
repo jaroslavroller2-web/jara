@@ -6,6 +6,7 @@ import time
 from typing import Callable
 
 from .config import Config, Trader
+from .dexscreener import DexScreener, DexScreenerError
 from .executor import BaseExecutor, SkipTrade
 from .notify import Notifier
 from .parser import LAMPORTS_PER_SOL, SwapSignal, parse_swap
@@ -30,6 +31,7 @@ class CopyBot:
         state: State,
         notifier: Notifier,
         now: Callable[[], float] = time.time,
+        dex: DexScreener | None = None,
     ):
         self.cfg = cfg
         self.rpc = rpc
@@ -37,6 +39,7 @@ class CopyBot:
         self.state = state
         self.notifier = notifier
         self.now = now
+        self.dex = dex
 
     @property
     def traders(self) -> list[Trader]:
@@ -111,6 +114,8 @@ class CopyBot:
         if self.executor.available_sol() - cfg.buy_amount_sol < cfg.sol_reserve:
             raise SkipTrade("málo SOL v peněžence")
 
+        liquidity = self.check_liquidity(signal)
+
         lamports = int(cfg.buy_amount_sol * LAMPORTS_PER_SOL)
         fill = self.executor.buy(signal, lamports)
         if fill.token_raw <= 0:
@@ -131,13 +136,41 @@ class CopyBot:
             "sol": round(fill.sol, 6), "tokens": fill.token_raw / 10**signal.decimals,
             "pnl_sol": "", "price_source": fill.price_source, "our_signature": fill.signature or "",
             "trader_signature": signal.signature,
-            "note": "" if fill.premium_pct is None else f"{fill.premium_pct:+.0f}% vs trader",
+            "note": "; ".join(n for n in (
+                "" if fill.premium_pct is None else f"{fill.premium_pct:+.0f}% vs trader", liquidity) if n),
         })
         tag = "📝 PAPÍROVĚ" if cfg.mode == "paper" else "💸"
         premium = "" if fill.premium_pct is None else f", cena {fill.premium_pct:+.0f} % oproti traderovi"
+        liq = f", {liquidity}" if liquidity else ""
         self.notifier.send(
-            f"{tag} Koupeno {short(signal.mint)} za {fill.sol:.3f} SOL (kopie {trader.name}{premium})"
+            f"{tag} Koupeno {short(signal.mint)} za {fill.sol:.3f} SOL (kopie {trader.name}{premium}{liq})"
         )
+
+    def check_liquidity(self, signal: SwapSignal) -> str:
+        """Přeskočí token s malou likviditou. Vrací poznámku pro log/oznámení.
+
+        Když DEX Screener nejde nebo token ještě nezná, nákup nebrzdí: chrání ho
+        pak limit dopadu na cenu z Jupiteru (max_price_impact_pct)."""
+        minimum = self.cfg.min_liquidity_usd
+        if not self.dex or minimum <= 0:
+            return ""
+        try:
+            stats = self.dex.token_stats(signal.mint)
+        except DexScreenerError as exc:
+            log.warning("DEX Screener nedostupný, likviditu nekontroluji: %s", exc)
+            return "likvidita neověřena"
+        if stats is None:
+            return "DEX Screener token nezná"
+        if stats.liquidity_usd is None:
+            if stats.bonding_curve:
+                cap = f", mcap ${stats.market_cap_usd:,.0f}" if stats.market_cap_usd else ""
+                return f"bonding curve{cap}"
+            return "likvidita neuvedena"
+        if stats.liquidity_usd < minimum:
+            raise SkipTrade(
+                f"malá likvidita ${stats.liquidity_usd:,.0f} (minimum ${minimum:,.0f})"
+            )
+        return f"likvidita ${stats.liquidity_usd:,.0f}"
 
     # --- prodej ----------------------------------------------------------
 
