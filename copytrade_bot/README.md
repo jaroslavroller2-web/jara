@@ -78,7 +78,7 @@ levný VPS (cca 100–150 Kč/měsíc).
 | trader | adresa | stav |
 |---|---|---|
 | euris | `DfMxre4cKmvogbLrPigxmibVTTQDuzjdXojWzjCXXhzj` | ✅ z kolscan.io, obchoduje přímo, bot jeho obchody vidí. ~6 nákupů denně, medián 0,26 SOL, drží typicky 5 min |
-| orangie | `DuQabFqdC9eeBULVa7TTdZYxe8vK8ct5DZr4Xcf7docy` | ⚠️ z kolscan.io, ale obchoduje přes FOMO – viz níže. Vypnuto |
+| orangie | `83b2LMf12aLec92kur3duRA8VvUkLaXUtML31aCcZNCM` | ✅ FOMO peněženka z fomowalletfinder.com (verified). Sám podepisuje, obchoduje v USDC. Kolscan adresa `DuQab…` sama neobchoduje |
 | kimchi | `Gs5FHwYLrDBmCmiv5VhBLCvyiBmBYfcPedZDqR88GYeX` | ❌ na kolscan.io není, adresa jen z článku BTCC. Drží ~668 SOL, sama nepodepisuje – stejný vzor jako Orangie. Vypnuto |
 
 Dalšího tradera přidáš do `traders:` v `config.yaml`. Adresy najdeš na kolscan.io.

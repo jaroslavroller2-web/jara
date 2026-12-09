@@ -25,21 +25,20 @@ paper_start_sol: 5.0          # simulovaný počáteční zůstatek
 
 state_dir: state
 
-# Peněženky traderů (adresy z kolscan.io, ověřeno 9. 12. 2026).
+# Peněženky traderů (ověřeno na blockchainu 9. 12. 2026).
 #
-# POZOR – Orangie obchoduje přes appku FOMO. Jeho kolscan adresa sama obchody
-# nepodepisuje, objevuje se jen v cizích FOMO transakcích. Bot jeho nákupy zatím
-# nevidí, proto je vypnutý (viz README → "Traderi přes FOMO").
-# Kimchi na kolscanu není. Adresa z internetu (Gs5FHw…, zdroj BTCC) drží ~668 SOL a za
-# posledních 22 h sama nic nepodepsala – stejně jako u Orangieho ji FOMO jen přikládá
-# k obchodům jiných uživatelů. Vypnuto.
+# Orangie: FOMO peněženka z fomowalletfinder.com (označená jako "verified"). Sám ji
+#   podepisuje, poplatky platí FOMO, obchoduje v USDC. Jeho kolscan adresa DuQab… sama
+#   neobchoduje – FOMO ji jen přikládá k obchodům jiných uživatelů.
+# Kimchi: skutečná peněženka není známá (na fomowalletfinder.com ani kolscan.io není).
+#   Adresa z internetu (Gs5FHw…, zdroj BTCC) sama neobchoduje. Vypnuto.
 traders:
+  - name: orangie
+    wallet: 83b2LMf12aLec92kur3duRA8VvUkLaXUtML31aCcZNCM
+    enabled: true
   - name: euris
     wallet: DfMxre4cKmvogbLrPigxmibVTTQDuzjdXojWzjCXXhzj
     enabled: true
-  - name: orangie
-    wallet: DuQabFqdC9eeBULVa7TTdZYxe8vK8ct5DZr4Xcf7docy
-    enabled: false
   - name: kimchi
     wallet: Gs5FHwYLrDBmCmiv5VhBLCvyiBmBYfcPedZDqR88GYeX
     enabled: false
