@@ -1,0 +1,138 @@
+"""Rozpoznání nákupu / prodeje memecoinu z transakce (getTransaction, jsonParsed).
+
+Nezáleží na tom, přes jakou platformu trader obchodoval (pump.fun, Raydium,
+Jupiter, Photon, FOMO app…). Díváme se jen na to, jak se změnily zůstatky jeho
+peněženky: ubylo SOL a přibyl token = NÁKUP, ubyl token a přibylo SOL = PRODEJ.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+WSOL_MINT = "So11111111111111111111111111111111111111112"
+USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+USDT_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
+STABLE_MINTS = {USDC_MINT, USDT_MINT}
+LAMPORTS_PER_SOL = 1_000_000_000
+
+# Změny SOL menší než tohle (poplatky, rent token účtu) nepovažujeme za obchod.
+MIN_SOL_CHANGE_LAMPORTS = 1_000_000  # 0.001 SOL
+
+
+@dataclass
+class SwapSignal:
+    side: str  # "buy" | "sell"
+    wallet: str
+    mint: str
+    signature: str
+    block_time: int | None
+    token_amount_raw: int  # kolik tokenu trader koupil / prodal (surové jednotky)
+    decimals: int
+    quote: str  # "SOL" | "USDC" | "USDT"
+    quote_amount: float  # kolik SOL/USD trader utratil (buy) nebo dostal (sell)
+    sell_fraction: float = 0.0  # jakou část své pozice trader prodal (0–1)
+
+    @property
+    def sol_amount(self) -> float | None:
+        return self.quote_amount if self.quote == "SOL" else None
+
+    @property
+    def token_amount(self) -> float:
+        return self.token_amount_raw / (10**self.decimals)
+
+    def price_sol(self) -> float | None:
+        """Cena za 1 celý token v SOL, za kterou obchodoval trader."""
+        if self.quote != "SOL" or self.token_amount_raw == 0:
+            return None
+        return self.quote_amount / self.token_amount
+
+
+def _owner_token_balances(entries: list[dict] | None, wallet: str) -> dict[str, tuple[int, int]]:
+    """mint -> (surový zůstatek, decimals) pro token účty vlastněné peněženkou."""
+    out: dict[str, tuple[int, int]] = {}
+    for e in entries or []:
+        if e.get("owner") != wallet:
+            continue
+        ui = e["uiTokenAmount"]
+        amount = int(ui["amount"])
+        decimals = int(ui["decimals"])
+        prev = out.get(e["mint"], (0, decimals))[0]
+        out[e["mint"]] = (prev + amount, decimals)
+    return out
+
+
+def _account_index(tx: dict, wallet: str) -> int | None:
+    for i, key in enumerate(tx["transaction"]["message"]["accountKeys"]):
+        pubkey = key["pubkey"] if isinstance(key, dict) else key
+        if pubkey == wallet:
+            return i
+    return None
+
+
+def parse_swap(tx: dict, wallet: str, signature: str | None = None) -> SwapSignal | None:
+    """Vrátí SwapSignal, pokud transakce je nákup/prodej tokenu peněženkou, jinak None."""
+    meta = tx.get("meta") or {}
+    if meta.get("err") is not None:
+        return None
+    signature = signature or tx["transaction"]["signatures"][0]
+
+    idx = _account_index(tx, wallet)
+    if idx is None:
+        return None
+
+    # Změna nativního SOL (poplatek transakce vracíme zpět, nejde o cenu obchodu).
+    sol_delta = meta["postBalances"][idx] - meta["preBalances"][idx]
+    if idx == 0:
+        sol_delta += meta.get("fee", 0)
+
+    pre = _owner_token_balances(meta.get("preTokenBalances"), wallet)
+    post = _owner_token_balances(meta.get("postTokenBalances"), wallet)
+
+    token_deltas: dict[str, tuple[int, int, int]] = {}  # mint -> (delta, pre, decimals)
+    for mint in set(pre) | set(post):
+        pre_amt, dec = pre.get(mint, (0, None))
+        post_amt, dec2 = post.get(mint, (0, None))
+        decimals = dec if dec is not None else dec2
+        delta = post_amt - pre_amt
+        if delta != 0:
+            token_deltas[mint] = (delta, pre_amt, decimals)
+
+    # WSOL se počítá jako SOL.
+    if WSOL_MINT in token_deltas:
+        sol_delta += token_deltas.pop(WSOL_MINT)[0]
+
+    stable_deltas = {m: token_deltas.pop(m) for m in list(token_deltas) if m in STABLE_MINTS}
+    if len(token_deltas) != 1:
+        return None  # žádný token, nebo token↔token swap – nekopírujeme
+    mint, (delta, pre_amt, decimals) = next(iter(token_deltas.items()))
+
+    # Čím se platilo: SOL, nebo stablecoin?
+    if abs(sol_delta) >= MIN_SOL_CHANGE_LAMPORTS:
+        quote, quote_delta = "SOL", sol_delta / LAMPORTS_PER_SOL
+    elif len(stable_deltas) == 1:
+        smint, (sdelta, _, sdec) = next(iter(stable_deltas.items()))
+        quote = "USDC" if smint == USDC_MINT else "USDT"
+        quote_delta = sdelta / (10**sdec)
+    else:
+        return None
+
+    common = dict(
+        wallet=wallet,
+        mint=mint,
+        signature=signature,
+        block_time=tx.get("blockTime"),
+        decimals=decimals,
+        quote=quote,
+    )
+    if delta > 0 and quote_delta < 0:
+        return SwapSignal(side="buy", token_amount_raw=delta, quote_amount=-quote_delta, **common)
+    if delta < 0 and quote_delta > 0:
+        sold = -delta
+        fraction = 1.0 if pre_amt <= 0 else min(1.0, sold / pre_amt)
+        return SwapSignal(
+            side="sell",
+            token_amount_raw=sold,
+            quote_amount=quote_delta,
+            sell_fraction=fraction,
+            **common,
+        )
+    return None  # např. převod tokenu bez platby

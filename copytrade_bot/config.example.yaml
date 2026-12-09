@@ -1,0 +1,36 @@
+# Zkopíruj na config.yaml a uprav.
+
+# paper = jen simulace (žádné skutečné peníze), live = skutečné obchody
+mode: paper
+
+rpc_url: https://api.mainnet-beta.solana.com   # veřejné RPC je pomalé a omezené – lepší Helius (.env RPC_URL)
+jupiter_url: https://lite-api.jup.ag/swap/v1
+poll_interval_sec: 2          # jak často kontrolovat peněženky
+
+# --- Nákupy ---
+buy_amount_sol: 0.1           # kolik SOL dát do každého zkopírovaného nákupu
+min_trader_buy_sol: 0.5       # kopírovat jen nákupy, kde trader dal aspoň tolik SOL (filtruje "testovací" mini nákupy)
+max_copy_delay_sec: 60        # starší obchod už nekopírovat (cena mezitím mohla vyletět)
+max_price_impact_pct: 25      # nekupovat, když by náš nákup pohnul cenou víc než o tolik %
+slippage_bps: 1500            # povolený skluz 15 % (memecoiny jsou divoké)
+priority_fee_lamports: 100000 # priority fee 0.0001 SOL, aby transakce prošla rychle (jen live)
+
+# --- Řízení rizika ---
+max_open_positions: 10        # max. počet současně držených tokenů
+max_total_sol: 1.0            # max. SOL vložených ve všech pozicích dohromady
+sol_reserve: 0.02             # tolik SOL vždy nechat v peněžence na poplatky
+
+# --- Papírové obchodování ---
+paper_start_sol: 5.0          # simulovaný počáteční zůstatek
+
+state_dir: state
+
+# Peněženky traderů. POZOR: adresy níže NEJSOU ověřené – pocházejí z veřejných
+# seznamů na internetu. Před ostrým obchodováním je ověř (README → "Ověření peněženek").
+traders:
+  - name: orangie
+    wallet: 96sErVjEN7LNJ6Uvj63bdRWZxNuBngj56fnT9biHLKBf
+    enabled: true
+  - name: kimchi
+    wallet: Gs5FHwYLrDBmCmiv5VhBLCvyiBmBYfcPedZDqR88GYeX
+    enabled: true

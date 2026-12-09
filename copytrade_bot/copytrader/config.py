@@ -1,0 +1,98 @@
+"""Načtení konfigurace (config.yaml) a tajných klíčů (.env / proměnné prostředí)."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+
+@dataclass
+class Trader:
+    name: str
+    wallet: str
+    enabled: bool = True
+
+
+@dataclass
+class Config:
+    mode: str = "paper"  # "paper" = jen simulace, "live" = skutečné peníze
+    rpc_url: str = "https://api.mainnet-beta.solana.com"
+    jupiter_url: str = "https://lite-api.jup.ag/swap/v1"
+    poll_interval_sec: float = 2.0
+
+    # Velikost a filtry nákupů
+    buy_amount_sol: float = 0.1
+    min_trader_buy_sol: float = 0.5
+    max_copy_delay_sec: float = 60.0
+    max_price_impact_pct: float = 25.0
+    slippage_bps: int = 1500
+    priority_fee_lamports: int = 100_000
+
+    # Řízení rizika
+    max_open_positions: int = 10
+    max_total_sol: float = 1.0
+    sol_reserve: float = 0.02
+
+    # Papírové obchodování
+    paper_start_sol: float = 5.0
+
+    state_dir: str = "state"
+    traders: list[Trader] = field(default_factory=list)
+
+    # Tajné hodnoty – jen z prostředí, nikdy ze souboru v gitu
+    private_key: str | None = None
+    telegram_token: str | None = None
+    telegram_chat_id: str | None = None
+    jupiter_api_key: str | None = None
+
+    @property
+    def is_live(self) -> bool:
+        return self.mode == "live"
+
+
+def load_dotenv(path: Path) -> None:
+    """Minimalistický načítač .env (KLIC=hodnota), nepřepisuje existující proměnné."""
+    if not path.exists():
+        return
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+def load_config(path: str | Path = "config.yaml") -> Config:
+    path = Path(path)
+    load_dotenv(path.parent / ".env")
+    if not path.exists():
+        raise SystemExit(
+            f"Chybí {path}. Zkopíruj config.example.yaml na config.yaml a uprav ho."
+        )
+    raw = yaml.safe_load(path.read_text()) or {}
+
+    traders = [
+        Trader(name=t["name"], wallet=t["wallet"].strip(), enabled=t.get("enabled", True))
+        for t in raw.pop("traders", []) or []
+    ]
+    known = set(Config.__dataclass_fields__)
+    unknown = set(raw) - known
+    if unknown:
+        raise SystemExit(f"Neznámé položky v {path}: {', '.join(sorted(unknown))}")
+
+    cfg = Config(**raw, traders=traders)
+    cfg.rpc_url = os.environ.get("RPC_URL", cfg.rpc_url)
+    cfg.private_key = os.environ.get("SOLANA_PRIVATE_KEY") or None
+    cfg.telegram_token = os.environ.get("TELEGRAM_BOT_TOKEN") or None
+    cfg.telegram_chat_id = os.environ.get("TELEGRAM_CHAT_ID") or None
+    cfg.jupiter_api_key = os.environ.get("JUPITER_API_KEY") or None
+
+    if cfg.mode not in ("paper", "live"):
+        raise SystemExit("mode musí být 'paper' nebo 'live'")
+    if cfg.is_live and not cfg.private_key:
+        raise SystemExit("Režim live potřebuje SOLANA_PRIVATE_KEY v .env")
+    if not any(t.enabled for t in cfg.traders):
+        raise SystemExit("V config.yaml není žádný zapnutý trader")
+    return cfg
