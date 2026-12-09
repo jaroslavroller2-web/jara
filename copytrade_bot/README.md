@@ -165,6 +165,8 @@ Nalezenou adresu ověř příkazem `inspect` a přidej do `config.yaml`.
 
 ### Jak Orangie vstupuje a vystupuje (on-chain, 8.–9. 12. 2026)
 
+Celá studie (jeho vlastní slova, rizika, obvinění, lekce pro bota): [ORANGIE.md](ORANGIE.md).
+
 Okno ~29 hodin (víc historie veřejné RPC nedrží), 34 transakcí:
 
 | token | vstup | výstup | výsledek |
