@@ -7,7 +7,9 @@ import logging
 from dataclasses import dataclass
 
 from .config import Config
-from .jupiter import Jupiter, JupiterError, price_impact_pct
+import requests
+
+from .jupiter import Jupiter, JupiterError, price_impact_pct, priority_fee_param
 from .parser import LAMPORTS_PER_SOL, SwapSignal, parse_swap
 from .rpc import SolanaRpc
 from .state import Position, State
@@ -26,6 +28,7 @@ class Fill:
     price_source: str  # "jupiter" | "trader" | "chain" | "cost"
     signature: str | None = None
     premium_pct: float | None = None  # o kolik % dráž jsme koupili než trader
+    wallet_empty: bool = False  # po prodeji v peněžence žádné tokeny nezůstaly (pozice je pryč)
 
 
 class BaseExecutor:
@@ -74,12 +77,28 @@ class BaseExecutor:
         try:
             back = self.jup.quote_sell(signal.mint, int(quote["outAmount"]), self.cfg.slippage_bps)
         except JupiterError as exc:
+            if exc.transient:  # výpadek/limit Jupiteru neznamená honeypot
+                log.warning("Test prodejnosti nešel (Jupiter: %s), pokračuji", exc)
+                return
             raise SkipTrade(f"token nejde prodat zpět (možný honeypot): {exc}") from exc
         loss = (1 - int(back["outAmount"]) / lamports) * 100
-        if loss > limit:
+        # Nabídka prodeje nepočítá s naším nákupem, takže skluz se v ní projeví 2x (tam i zpět).
+        # Ten už hlídá max_price_impact_pct – tady jde o to, co zbude navíc: daň, poplatky, past.
+        extra = loss - 2 * (price_impact_pct(quote) + price_impact_pct(back))
+        if extra > limit:
             raise SkipTrade(
-                f"okamžitý prodej by ztratil {loss:.0f} % (limit {limit:.0f} %) – daň nebo mizerná likvidita"
+                f"okamžitý prodej by ztratil {loss:.0f} % (bez skluzu {extra:.0f} %, limit {limit:.0f} %)"
+                " – daň nebo past"
             )
+
+    def position_value_sol(self, position: Position) -> float | None:
+        """Kolik SOL by teď přinesl prodej celé pozice (None = Jupiter cenu nedá)."""
+        try:
+            q = self.jup.quote_sell(position.mint, position.token_raw, self.cfg.slippage_bps)
+        except JupiterError as exc:
+            log.warning("Cena %s nedostupná: %s", position.mint[:6], exc)
+            return None
+        return int(q["outAmount"]) / LAMPORTS_PER_SOL
 
     def available_sol(self) -> float:
         raise NotImplementedError
@@ -87,7 +106,8 @@ class BaseExecutor:
     def buy(self, signal: SwapSignal, lamports: int) -> Fill:
         raise NotImplementedError
 
-    def sell(self, position: Position, token_raw: int, signal: SwapSignal) -> Fill:
+    def sell(self, position: Position, token_raw: int, signal: SwapSignal | None) -> Fill:
+        """signal = prodej tradera, který kopírujeme; None = vlastní výstup bota."""
         raise NotImplementedError
 
 
@@ -108,6 +128,8 @@ class PaperExecutor(BaseExecutor):
             quote, premium = self._buy_quote(signal, lamports)
             fill = Fill(int(quote["outAmount"]), sol, "jupiter", premium_pct=premium)
         except JupiterError as exc:
+            if not exc.transient:  # Jupiter token nekoupí (žádná cesta) – ani naživo by to nešlo
+                raise SkipTrade(f"Jupiter token nekoupí: {exc}") from exc
             price = signal.price_sol()
             if not price:
                 raise SkipTrade(f"není cena (Jupiter: {exc})") from exc
@@ -116,11 +138,13 @@ class PaperExecutor(BaseExecutor):
         self.state.paper_sol_balance -= sol
         return fill
 
-    def sell(self, position: Position, token_raw: int, signal: SwapSignal) -> Fill:
+    def sell(self, position: Position, token_raw: int, signal: SwapSignal | None) -> Fill:
         try:
             quote = self.jup.quote_sell(position.mint, token_raw, self.cfg.slippage_bps)
             fill = Fill(token_raw, int(quote["outAmount"]) / LAMPORTS_PER_SOL, "jupiter")
         except JupiterError as exc:
+            if signal is None:  # vlastní výstup bez ceny neprovádět – zkusí se při další kontrole
+                raise SkipTrade(f"není cena (Jupiter: {exc})") from exc
             price = signal.price_sol()
             if price:
                 sol = price * token_raw / 10**position.decimals
@@ -154,19 +178,47 @@ class LiveExecutor(BaseExecutor):
     def available_sol(self) -> float:
         return self.rpc.get_balance(self.pubkey) / LAMPORTS_PER_SOL
 
-    def _execute(self, quote: dict) -> str:
+    def _execute(self, quote: dict) -> tuple[str, bool]:
+        """Pošle swap. Vrací (podpis, potvrzeno). Nepotvrzená transakce mohla i tak projít –
+        volající to dorovná podle zůstatku tokenu v peněžence."""
         from solders.transaction import VersionedTransaction
 
-        tx_b64 = self.jup.swap_transaction(quote, self.pubkey, self.cfg.priority_fee_lamports)
+        cfg = self.cfg
+        fee = priority_fee_param(cfg.priority_fee_mode, cfg.priority_fee_lamports,
+                                 cfg.priority_fee_max_lamports, cfg.jito_tip_lamports)
+        tx_b64 = self.jup.swap_transaction(quote, self.pubkey, fee)
         unsigned = VersionedTransaction.from_bytes(base64.b64decode(tx_b64))
         signed = VersionedTransaction(unsigned.message, [self.keypair])
-        sig = self.rpc.send_transaction(base64.b64encode(bytes(signed)).decode())
-        if not self.rpc.wait_for_confirmation(sig):
-            raise SkipTrade(f"transakce {sig} neprošla")
-        return sig
+        signed_b64 = base64.b64encode(bytes(signed)).decode()
+        if cfg.priority_fee_mode == "jito":
+            self._send_jito(signed_b64)
+        sig = self.rpc.send_transaction(signed_b64)
+        return sig, self.rpc.wait_for_confirmation(sig)
+
+    def _send_jito(self, signed_b64: str) -> None:
+        """Pošle transakci i do Jito block engine (tip dostane validátor, který ji zařadí).
+        Selhání nevadí – stejná transakce jde i přes normální RPC, podpis je jeden."""
+        try:
+            requests.post(self.cfg.jito_url, json={
+                "jsonrpc": "2.0", "id": 1, "method": "sendTransaction",
+                "params": [signed_b64, {"encoding": "base64"}],
+            }, timeout=5).raise_for_status()
+        except requests.RequestException as exc:
+            log.warning("Jito neodpověděl (%s), transakce jde jen přes RPC", exc)
+
+    def _balance(self, mint: str) -> int | None:
+        try:
+            return self.rpc.get_token_balance(self.pubkey, mint)
+        except Exception as exc:  # RPC chyba nesmí rozbít účetnictví už odeslaného obchodu
+            log.warning("Zůstatek %s nejde zjistit: %s", mint[:6], exc)
+            return None
 
     def _own_swap(self, sig: str, mint: str, side: str) -> SwapSignal | None:
-        tx = self.rpc.get_transaction(sig)
+        try:
+            tx = self.rpc.get_transaction(sig)
+        except Exception as exc:
+            log.warning("Transakci %s nejde načíst: %s", sig[:12], exc)
+            return None
         parsed = parse_swap(tx, self.pubkey, sig) if tx else None
         if parsed and parsed.mint == mint and parsed.side == side and parsed.quote == "SOL":
             return parsed
@@ -177,25 +229,42 @@ class LiveExecutor(BaseExecutor):
             quote, premium = self._buy_quote(signal, lamports)
         except JupiterError as exc:
             raise SkipTrade(str(exc)) from exc
-        sig = self._execute(quote)
-        own = self._own_swap(sig, signal.mint, "buy")
+        before = self._balance(signal.mint) or 0
+        sig, confirmed = self._execute(quote)
+        own = self._own_swap(sig, signal.mint, "buy") if confirmed else None
         if own:
             return Fill(own.token_amount_raw, own.quote_amount, "chain", sig, premium_pct=premium)
-        return Fill(int(quote["outAmount"]), lamports / LAMPORTS_PER_SOL, "jupiter", sig, premium_pct=premium)
+        # Skutečný příchozí počet tokenů podle peněženky (přesnější než nabídka, skluz až 15 %).
+        after = self._balance(signal.mint)
+        if after is not None and after > before:
+            return Fill(after - before, lamports / LAMPORTS_PER_SOL, "balance", sig, premium_pct=premium)
+        if confirmed:
+            return Fill(int(quote["outAmount"]), lamports / LAMPORTS_PER_SOL, "jupiter", sig,
+                        premium_pct=premium)
+        raise SkipTrade(f"nákup {sig} nebyl potvrzen a tokeny nepřišly")
 
-    def sell(self, position: Position, token_raw: int, signal: SwapSignal) -> Fill:
+    def sell(self, position: Position, token_raw: int, signal: SwapSignal | None) -> Fill:
         actual = self.rpc.get_token_balance(self.pubkey, position.mint)
         token_raw = min(token_raw, actual)
         if token_raw <= 0:
-            raise SkipTrade("v peněžence žádné tokeny k prodeji")
+            # Tokeny nejsou (prodané mimo bota, přesunuté, nebo nákup dopadl jinak) – pozici uzavřít.
+            return Fill(0, 0.0, "chain", None, wallet_empty=True)
         # Při prodeji chceme ven za každou cenu – vyšší skluz.
         slippage = max(self.cfg.slippage_bps, 3000)
         try:
             quote = self.jup.quote_sell(position.mint, token_raw, slippage)
         except JupiterError as exc:
             raise SkipTrade(str(exc)) from exc
-        sig = self._execute(quote)
-        own = self._own_swap(sig, position.mint, "sell")
+        sig, confirmed = self._execute(quote)
+        own = self._own_swap(sig, position.mint, "sell") if confirmed else None
+        after = self._balance(position.mint)
+        empty = after == 0
         if own:
-            return Fill(own.token_amount_raw, own.quote_amount, "chain", sig)
-        return Fill(token_raw, int(quote["outAmount"]) / LAMPORTS_PER_SOL, "jupiter", sig)
+            return Fill(own.token_amount_raw, own.quote_amount, "chain", sig, wallet_empty=empty)
+        if after is not None and after < actual:
+            sold = actual - after
+            sol = int(quote["outAmount"]) / LAMPORTS_PER_SOL * sold / token_raw
+            return Fill(sold, sol, "balance", sig, wallet_empty=empty)
+        if confirmed:
+            return Fill(token_raw, int(quote["outAmount"]) / LAMPORTS_PER_SOL, "jupiter", sig, wallet_empty=empty)
+        raise SkipTrade(f"prodej {sig} nebyl potvrzen a tokeny neubyly")

@@ -34,10 +34,14 @@ def mint_risks(account: dict | None) -> list[str]:
             )
             if bps > 0:
                 risks.append(f"daň z převodu {bps / 100:g} %")
+            elif state.get("transferFeeConfigAuthority"):
+                risks.append("tvůrce může zavést daň z převodu")
         elif name == "permanentDelegate" and state.get("delegate"):
             risks.append("trvalý delegát může tokeny komukoli vzít")
         elif name == "transferHook" and state.get("programId"):
             risks.append("transfer hook (při převodu běží cizí kód)")
+        elif name == "transferHook" and state.get("authority"):
+            risks.append("tvůrce může zapnout transfer hook (cizí kód při převodu)")
         elif name == "nonTransferable":
             risks.append("token nejde převést")
         elif name == "defaultAccountState" and state.get("accountState") == "frozen":
@@ -45,3 +49,23 @@ def mint_risks(account: dict | None) -> list[str]:
         elif name == "pausableConfig" and state.get("authority"):
             risks.append("tvůrce může token pozastavit")
     return risks
+
+
+def top_holders_pct(holders: list[tuple[str, int]], supply: int, top: int = 10) -> float | None:
+    """Kolik % supply drží `top` největších SKUTEČNÝCH peněženek.
+
+    Pooly, bonding curve a lockery jsou účty programů (adresa mimo ed25519 křivku),
+    běžná peněženka je na křivce – tak se od sebe poznají a pooly se nepočítají.
+    """
+    from solders.pubkey import Pubkey
+
+    if supply <= 0:
+        return None
+    wallets = []
+    for owner, amount in holders:
+        try:
+            if Pubkey.from_string(owner).is_on_curve():
+                wallets.append(amount)
+        except ValueError:
+            continue
+    return sum(sorted(wallets, reverse=True)[:top]) / supply * 100

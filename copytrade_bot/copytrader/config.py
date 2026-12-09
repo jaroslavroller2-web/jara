@@ -22,6 +22,8 @@ class Config:
     jupiter_url: str = "https://lite-api.jup.ag/swap/v1"
     dexscreener_url: str = "https://api.dexscreener.com"
     poll_interval_sec: float = 2.0
+    ws_url: str | None = None  # websocket pro okamžité zachycení obchodu; None = odvodit z rpc_url
+    use_websocket: bool = True
 
     # Velikost a filtry nákupů
     buy_amount_sol: float = 0.1
@@ -33,8 +35,13 @@ class Config:
     require_liquidity_data: bool = False  # bez údaje o likviditě (nový pool, výpadek) nekupovat
     rug_checks: bool = True  # nekupovat tokeny s mint/freeze authority a nebezpečnými rozšířeními
     max_roundtrip_loss_pct: float = 20.0  # test prodejnosti: kolik % by se ztratilo okamžitým prodejem, 0 = vypnuto
+    max_top10_holders_pct: float = 30.0  # top 10 skutečných držitelů (bez poolů) smí mít max tolik %, 0 = vypnuto
     slippage_bps: int = 1500
-    priority_fee_lamports: int = 100_000
+    priority_fee_lamports: int = 100_000  # pro priority_fee_mode "fixed"
+    priority_fee_mode: str = "dynamic"  # "dynamic" (Jupiter odhadne podle sítě), "fixed", "jito"
+    priority_fee_max_lamports: int = 2_000_000  # strop pro dynamic (0.002 SOL)
+    jito_tip_lamports: int = 500_000  # tip pro Jito (mode "jito"), 0.0005 SOL
+    jito_url: str = "https://mainnet.block-engine.jito.wtf/api/v1/transactions"
 
     # Řízení rizika
     max_open_positions: int = 10
@@ -42,6 +49,13 @@ class Config:
     sol_reserve: float = 0.02
     max_daily_loss_sol: float = 0.3  # po takové realizované ztrátě za den už nekupovat, 0 = vypnuto
     trader_max_loss_sol: float = 0.3  # tradera, na jehož kopiích ztratíme tolik, pozastavit, 0 = vypnuto
+
+    # Vlastní výstupy (jako profíci) – navíc ke kopírování prodejů tradera
+    take_profit_x: float = 2.0  # při kolikanásobku vybrat část zisku, 0 = vypnuto
+    take_profit_sell_pct: float = 50.0  # kolik % pozice při take_profit_x prodat (50 % při 2x = vklad zpět)
+    stop_loss_pct: float = 60.0  # pojistka: při ztrátě tolika % prodat vše, 0 = vypnuto
+    max_hold_hours: float = 72.0  # pozici starší než tolik hodin prodat, 0 = vypnuto
+    exit_check_sec: float = 15.0  # jak často kontrolovat ceny otevřených pozic
 
     # Papírové obchodování
     paper_start_sol: float = 5.0
@@ -97,6 +111,10 @@ def load_config(path: str | Path = "config.yaml") -> Config:
     cfg.telegram_chat_id = os.environ.get("TELEGRAM_CHAT_ID") or None
     cfg.jupiter_api_key = os.environ.get("JUPITER_API_KEY") or None
 
+    if cfg.priority_fee_mode not in ("dynamic", "fixed", "jito"):
+        raise SystemExit("priority_fee_mode musí být 'dynamic', 'fixed' nebo 'jito'")
+    if not 0 < cfg.take_profit_sell_pct <= 100:
+        raise SystemExit("take_profit_sell_pct musí být mezi 0 a 100")
     if cfg.mode not in ("paper", "live"):
         raise SystemExit("mode musí být 'paper' nebo 'live'")
     if cfg.is_live and not cfg.private_key:

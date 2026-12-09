@@ -22,10 +22,11 @@ class SolanaRpc:
         self.session = requests.Session()
         self._id = 0
 
-    def call(self, method: str, params: list | None = None) -> Any:
+    def call(self, method: str, params: list | None = None, retries: int | None = None) -> Any:
         delay = 0.5
         last_err: Exception | None = None
-        for attempt in range(self.retries + 1):
+        retries = self.retries if retries is None else retries
+        for attempt in range(retries + 1):
             self._id += 1
             payload = {"jsonrpc": "2.0", "id": self._id, "method": method, "params": params or []}
             try:
@@ -39,7 +40,7 @@ class SolanaRpc:
                 return data.get("result")
             except (requests.RequestException, RpcError, ValueError) as exc:
                 last_err = exc
-                if attempt < self.retries:
+                if attempt < retries:
                     time.sleep(delay)
                     delay = min(delay * 2, 8)
         raise RpcError(f"{method} selhalo: {last_err}")
@@ -75,9 +76,27 @@ class SolanaRpc:
             time.sleep(0.5 * (i + 1))
         return None
 
-    def get_account_info(self, address: str) -> dict | None:
-        res = self.call("getAccountInfo", [address, {"encoding": "jsonParsed", "commitment": "confirmed"}])
+    def get_account_info(self, address: str, retries: int | None = None) -> dict | None:
+        res = self.call("getAccountInfo", [address, {"encoding": "jsonParsed", "commitment": "confirmed"}],
+                        retries=retries)
         return (res or {}).get("value")
+
+    def token_holders(self, mint: str) -> tuple[list[tuple[str, int]], int]:
+        """Největší token účty [(vlastník, surové množství)] a celkový supply.
+
+        Používá indexované metody – veřejné RPC je často nepodporuje (pak RpcError
+        hned, bez opakování), Helius ano."""
+        largest = self.call("getTokenLargestAccounts", [mint, {"commitment": "confirmed"}], retries=0)
+        supply = self.call("getTokenSupply", [mint, {"commitment": "confirmed"}], retries=0)
+        accounts = (largest or {}).get("value") or []
+        addresses = [a["address"] for a in accounts]
+        infos = self.call("getMultipleAccounts", [addresses, {"encoding": "jsonParsed"}], retries=1) if addresses else {}
+        owners = []
+        for acc, info in zip(accounts, (infos or {}).get("value") or []):
+            owner = (((info or {}).get("data") or {}).get("parsed") or {}).get("info", {}).get("owner")
+            if owner:
+                owners.append((owner, int(acc["amount"])))
+        return owners, int(supply["value"]["amount"])
 
     def get_balance(self, address: str) -> int:
         res = self.call("getBalance", [address, {"commitment": "confirmed"}])

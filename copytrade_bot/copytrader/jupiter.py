@@ -9,7 +9,11 @@ from .parser import USDC_MINT, WSOL_MINT
 
 
 class JupiterError(Exception):
-    pass
+    """transient=True: výpadek/limit (zkusit později), False: Jupiter odmítl (např. žádná cesta)."""
+
+    def __init__(self, message: str, transient: bool = True):
+        super().__init__(message)
+        self.transient = transient
 
 
 class Jupiter:
@@ -36,7 +40,8 @@ class Jupiter:
         except (requests.RequestException, ValueError) as exc:
             raise JupiterError(f"quote selhal: {exc}") from exc
         if resp.status_code != 200 or "outAmount" not in data:
-            raise JupiterError(f"quote selhal: HTTP {resp.status_code} {data}")
+            transient = resp.status_code == 429 or resp.status_code >= 500
+            raise JupiterError(f"quote selhal: HTTP {resp.status_code} {data}", transient=transient)
         return data
 
     def quote_buy(self, mint: str, lamports: int, slippage_bps: int) -> dict:
@@ -56,8 +61,8 @@ class Jupiter:
         self._sol_usd = (price, time.time())
         return price
 
-    def swap_transaction(self, quote: dict, user_pubkey: str, priority_fee_lamports: int) -> str:
-        """Vrátí nepodepsanou transakci v base64."""
+    def swap_transaction(self, quote: dict, user_pubkey: str, prioritization: int | dict) -> str:
+        """Vrátí nepodepsanou transakci v base64. prioritization viz priority_fee_param()."""
         try:
             resp = self.session.post(
                 f"{self.base_url}/swap",
@@ -66,7 +71,7 @@ class Jupiter:
                     "userPublicKey": user_pubkey,
                     "wrapAndUnwrapSol": True,
                     "dynamicComputeUnitLimit": True,
-                    "prioritizationFeeLamports": priority_fee_lamports,
+                    "prioritizationFeeLamports": prioritization,
                 },
                 timeout=self.timeout,
             )
@@ -76,6 +81,20 @@ class Jupiter:
         if resp.status_code != 200 or "swapTransaction" not in data:
             raise JupiterError(f"swap selhal: HTTP {resp.status_code} {data}")
         return data["swapTransaction"]
+
+
+def priority_fee_param(mode: str, fixed_lamports: int, max_lamports: int, jito_tip: int) -> int | dict:
+    """Hodnota pro Jupiter /swap prioritizationFeeLamports.
+
+    dynamic: Jupiter odhadne poplatek podle aktuálního provozu (úroveň veryHigh, se stropem),
+    jito: tip validátorům přes Jito (transakce se pak posílá i do Jito block engine),
+    fixed: pevná částka.
+    """
+    if mode == "dynamic":
+        return {"priorityLevelWithMaxLamports": {"maxLamports": max_lamports, "priorityLevel": "veryHigh"}}
+    if mode == "jito":
+        return {"jitoTipLamports": jito_tip}
+    return fixed_lamports
 
 
 def price_impact_pct(quote: dict) -> float:

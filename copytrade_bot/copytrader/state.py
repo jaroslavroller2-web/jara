@@ -19,6 +19,7 @@ class Position:
     entry_signature: str | None = None
     trader_entry_signature: str | None = None
     realized_pnl_sol: float = 0.0  # zisk/ztráta z dosavadních částečných prodejů
+    take_profit_done: bool = False  # vlastní take profit (take_profit_x) už proběhl
 
     @property
     def token_amount(self) -> float:

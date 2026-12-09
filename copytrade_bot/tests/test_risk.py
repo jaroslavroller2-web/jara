@@ -89,7 +89,7 @@ class TaxedJupiter(FakeJupiter):
 
     def quote_sell(self, mint, token_raw, slippage):
         if self.sell_down:
-            raise JupiterError("no route")
+            raise JupiterError("no route", transient=self.sell_down == "transient")
         q = super().quote_sell(mint, token_raw, slippage)
         return {**q, "outAmount": str(int(int(q["outAmount"]) * self.keep))}
 
@@ -99,6 +99,23 @@ def test_honeypot_without_sell_route_skipped(tmp_path):
     buy(bot, rpc)
     assert state.positions == {}
     assert any("nejde prodat zpět" in m for m in notes.messages)
+
+
+def test_jupiter_outage_on_sell_quote_is_not_honeypot(tmp_path):
+    bot, rpc, state, _, _ = make_bot(tmp_path, jup=TaxedJupiter(sell_down="transient"))
+    buy(bot, rpc)
+    assert MINT in state.positions
+
+
+def test_paper_does_not_simulate_untradable_token(tmp_path):
+    class NoRoute(FakeJupiter):
+        def quote_buy(self, mint, lamports, slippage):
+            raise JupiterError("HTTP 400 Could not find any route", transient=False)
+
+    bot, rpc, state, _, notes = make_bot(tmp_path, jup=NoRoute())
+    buy(bot, rpc)
+    assert state.positions == {}
+    assert any("Jupiter token nekoupí" in m for m in notes.messages)
 
 
 def test_roundtrip_loss_over_limit_skipped(tmp_path):

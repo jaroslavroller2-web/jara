@@ -1,4 +1,5 @@
 requests>=2.31
 PyYAML>=6.0
+websocket-client>=1.6  # okamžité zachycení obchodů
 solders>=0.21   # podepisování transakcí (potřeba jen pro režim live)
 pytest>=8       # testy

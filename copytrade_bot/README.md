@@ -161,13 +161,36 @@ Až budeš mít aspoň pár týdnů papírových výsledků a budou kladné:
 | `max_entry_premium_pct` | nekupovat, když je cena už o víc % výš, než za kolik koupil trader (zbytek jeho růstu už je pryč). U traderů platících USDC se přepočítá přes cenu SOL |
 | `min_liquidity_usd` | nekupovat token, který má podle DEX Screeneru ve všech poolech dohromady méně než tolik $ (výchozí 10 000). Malá likvidita = při prodeji ztratíš hodně na skluzu, nebo pool někdo vytáhne. Když trader kupuje na bonding curve (pump.fun, Meteora DBC, LaunchLab, Moonshot, boop – pozná se z jeho transakce), nekontroluje se: křivka tokeny vždy vykoupí. 0 = vypnuto |
 | `require_liquidity_data` | `false`: když DEX Screener nejde nebo token ještě nezná (úplně nový pool), nákup projde a hlídá ho jen test prodejnosti. `true`: takové nákupy přeskočit |
+| `max_top10_holders_pct` | nekupovat, když 10 největších skutečných peněženek drží víc než tolik % (výchozí 30). Pooly, bonding curve a lockery se nepočítají (jsou to adresy programů, ne peněženky). Funguje jen s Helius RPC – veřejné RPC tyhle dotazy odmítá, kontrola se pak přeskočí |
 | `rug_checks` | přeskočit token, kde tvůrce může dotisknout tokeny (mint authority), zmrazit je (freeze authority), nebo má Token-2022 past: daň z převodu, trvalý delegát (může tokeny vzít), transfer hook, nepřevoditelnost, pozastavení. Pump.fun tokeny projdou, authority odebírá. Koncentraci držitelů zatím nekontroluje (veřejné RPC to nedá, s Helius jde přidat) |
 | `max_roundtrip_loss_pct` | test prodejnosti: před nákupem se Jupiter zeptá, za kolik by šlo koupené hned prodat. Když prodat nejde (honeypot) nebo by se ztratilo víc než tolik % (daň, mizerná likvidita), nekupuje. Výchozí 20 |
 | `slippage_bps` | povolený skluz, 1500 = 15 % |
 | `max_open_positions`, `max_total_sol` | strop na počet pozic a na celkem vložené SOL |
 | `sol_reserve` | kolik SOL nechat vždy na poplatky |
+| `take_profit_x`, `take_profit_sell_pct` | profi „vybrat vklad“: při 2x prodat 50 % pozice, zbytek jede zdarma. Pak dál kopíruje prodeje tradera |
+| `stop_loss_pct` | pojistka: při ztrátě tolika % (výchozí 60) prodat vše. Hlavně pro případ, že trader prodá jinde nebo tokeny přesune a bot to neuvidí |
+| `max_hold_hours` | pozici starší než tolik hodin (výchozí 72) prodat |
+| `use_websocket` | obchod tradera zachytit hned přes websocket (~0.5 s), ne až při další kontrole. Kontrola každé 2 s zůstává jako záloha (s websocketem jednou za 10 s) |
+| `priority_fee_mode` | `dynamic` (výchozí): poplatek odhadne Jupiter podle aktuálního provozu, se stropem `priority_fee_max_lamports`. `jito`: tip validátorům přes Jito, transakce jde i do Jito block engine (rychlejší při návalu). `fixed`: pevný `priority_fee_lamports` |
 | `max_daily_loss_sol` | denní limit ztráty: když realizovaná ztráta za dnešek (místní čas) dosáhne tolika SOL, bot do půlnoci nekupuje. Prodeje kopíruje dál. Počítá jen uzavřené obchody, ne propad otevřených pozic |
 | `trader_max_loss_sol` | když kopie jednoho tradera ztratí tolik SOL, bot ho pozastaví (viz `status` a `unpause`) |
+
+## Co používají profíci a co z toho bot umí
+
+| profi nástroj | v botovi |
+|---|---|
+| okamžité zachycení obchodu (websocket) | ano, `use_websocket` |
+| priority fee podle provozu, Jito tipy (Axiom, Photon, BullX) | ano, `priority_fee_mode` |
+| rychlé soukromé RPC | připraveno – stačí Helius URL do `.env` |
+| kontrola mint/freeze authority a Token-2022 pastí (RugCheck) | ano, `rug_checks` |
+| test prodejnosti / honeypot | ano, `max_roundtrip_loss_pct` |
+| likvidita poolu (DEX Screener) | ano, `min_liquidity_usd` |
+| koncentrace držitelů (GMGN, Bubblemaps) | ano, `max_top10_holders_pct` (s Helius) |
+| vybrat vklad při 2x, stop loss, max. doba držení | ano, `take_profit_x`, `stop_loss_pct`, `max_hold_hours` |
+| denní limit ztráty, skóre traderů | ano, `max_daily_loss_sol`, `trader_max_loss_sol`, `status` |
+| sociální signály z X | ne: API stojí od ~200 $/měsíc a trader nakoupí dřív, než se o tokenu píše |
+| Geyser/gRPC stream, vlastní node, co-location | ne: stovky $ měsíčně, pro malý kapitál se nevyplatí |
+| bundly/snipe při spuštění tokenu | ne: to není kopírování, jiná (riskantní) hra |
 
 ## Na co si dát pozor
 

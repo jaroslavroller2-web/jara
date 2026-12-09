@@ -29,8 +29,17 @@ class FakeRpc:
 
     mint_info: dict = {"mintAuthority": None, "freezeAuthority": None, "decimals": 6}
 
-    def get_account_info(self, address):
+    def get_account_info(self, address, retries=None):
         return {"data": {"parsed": {"type": "mint", "info": self.mint_info}}}
+
+    holders = None  # None = jako veřejné RPC: indexované dotazy nejdou
+
+    def token_holders(self, mint):
+        from copytrader.rpc import RpcError
+
+        if self.holders is None:
+            raise RpcError("getTokenLargestAccounts selhalo: HTTP 403")
+        return self.holders
 
 
 class FakeJupiter:
@@ -199,7 +208,7 @@ def test_live_executor_signs_jupiter_transaction():
     cfg = Config(mode="live", private_key=str(kp))
     ex = LiveExecutor(cfg, Jup(), Rpc())
     assert ex.pubkey == str(kp.pubkey())
-    assert ex._execute({}) == "sigX"
+    assert ex._execute({}) == ("sigX", True)
     assert all(sent["tx"].verify_with_results())
 
 

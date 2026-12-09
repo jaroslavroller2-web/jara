@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from typing import Callable
 
@@ -11,12 +12,14 @@ from .executor import BaseExecutor, SkipTrade
 from .notify import Notifier
 from .parser import LAMPORTS_PER_SOL, SwapSignal, parse_swap
 from .rpc import RpcError, SolanaRpc
-from .rugcheck import mint_risks
+from .rugcheck import mint_risks, top_holders_pct
 from .state import Position, State, log_trade
+from .watcher import TradeWatcher, ws_url_from_rpc
 
 log = logging.getLogger("copytrader")
 
 SIGNATURE_PAGE = 25
+FALLBACK_POLL_SEC = 10.0  # záložní dotazování, když je websocket připojený
 
 
 def short(mint: str) -> str:
@@ -41,6 +44,7 @@ class CopyBot:
         self.notifier = notifier
         self.now = now
         self.dex = dex
+        self._holders_off_until = 0.0  # RPC neumí indexované dotazy -> chvíli nezkoušet
 
     @property
     def traders(self) -> list[Trader]:
@@ -125,6 +129,7 @@ class CopyBot:
             raise SkipTrade("málo SOL v peněžence")
 
         self.check_rug(signal)
+        holders = self.check_holders(signal)
         liquidity = self.check_liquidity(signal)
 
         lamports = int(cfg.buy_amount_sol * LAMPORTS_PER_SOL)
@@ -149,7 +154,7 @@ class CopyBot:
             "pnl_sol": "", "price_source": fill.price_source, "our_signature": fill.signature or "",
             "trader_signature": signal.signature,
             "note": "; ".join(n for n in (
-                "" if fill.premium_pct is None else f"{fill.premium_pct:+.0f}% vs trader", liquidity) if n),
+                "" if fill.premium_pct is None else f"{fill.premium_pct:+.0f}% vs trader", liquidity, holders) if n),
         })
         tag = "📝 PAPÍROVĚ" if cfg.mode == "paper" else "💸"
         premium = "" if fill.premium_pct is None else f", cena {fill.premium_pct:+.0f} % oproti traderovi"
@@ -202,36 +207,89 @@ class CopyBot:
 
         pct = signal.sell_fraction * 100
         self.notifier.send(f"🔴 {trader.name} PRODAL {pct:.0f} % pozice {short(signal.mint)}")
-
         full_exit = signal.sell_fraction >= 0.99
         amount = pos.token_raw if full_exit else int(pos.token_raw * signal.sell_fraction)
+        self.sell_position(pos, amount, full_exit, signal, f"{pct:.0f}% pozice tradera")
+
+    def sell_position(self, pos: Position, amount: int, full_exit: bool,
+                      signal: SwapSignal | None, note: str) -> None:
+        """Prodá `amount` tokenů z pozice a zaúčtuje zisk/ztrátu (kopie i vlastní výstupy)."""
         if amount <= 0:
             return
-
         fill = self.executor.sell(pos, amount, signal)
         sold = min(fill.token_raw, pos.token_raw)
-        cost_part = pos.cost_sol * sold / pos.token_raw
+        closed = full_exit or fill.wallet_empty or sold >= pos.token_raw
+        # Při uzavření se započítá celý zbylý náklad – i když v peněžence bylo méně
+        # tokenů, než bot evidoval (skluz u nákupu), jinak by ztráta zmizela.
+        cost_part = pos.cost_sol if closed else pos.cost_sol * sold / pos.token_raw
         pnl = fill.sol - cost_part
+        if fill.wallet_empty and sold == 0:
+            note += "; v peněžence nebyly tokeny – zkontroluj ručně"
         pos.token_raw -= sold
         pos.cost_sol -= cost_part
         pos.realized_pnl_sol += pnl
-        closed = full_exit or pos.token_raw <= 0
         if closed:
-            del self.state.positions[signal.mint]
-        self.record_pnl(trader, pnl, closed, pos.realized_pnl_sol)
+            self.state.positions.pop(pos.mint, None)
+        self.record_pnl(pos.trader, pnl, closed, pos.realized_pnl_sol)
 
         log_trade(self.cfg.state_dir, {
-            "mode": self.cfg.mode, "side": "sell", "trader": trader.name, "mint": signal.mint,
+            "mode": self.cfg.mode, "side": "sell", "trader": pos.trader, "mint": pos.mint,
             "sol": round(fill.sol, 6), "tokens": sold / 10**pos.decimals, "pnl_sol": round(pnl, 6),
             "price_source": fill.price_source, "our_signature": fill.signature or "",
-            "trader_signature": signal.signature, "note": f"{pct:.0f}% pozice tradera",
+            "trader_signature": signal.signature if signal else "", "note": note,
         })
         sign = "+" if pnl >= 0 else ""
         self.notifier.send(
-            f"{'📝 PAPÍROVĚ' if self.cfg.mode == 'paper' else '💸'} Prodáno {short(signal.mint)} "
-            f"za {fill.sol:.3f} SOL ({sign}{pnl:.3f} SOL). Celkem realizováno: "
+            f"{'📝 PAPÍROVĚ' if self.cfg.mode == 'paper' else '💸'} Prodáno {short(pos.mint)} "
+            f"za {fill.sol:.3f} SOL ({sign}{pnl:.3f} SOL, {note}). Celkem realizováno: "
             f"{self.state.realized_pnl_sol:+.3f} SOL"
         )
+
+    # --- vlastní výstupy: take profit, stop loss, max. doba držení ---------
+
+    def check_exits(self) -> None:
+        """Projde otevřené pozice a podle aktuální ceny (Jupiter) případně prodá.
+
+        Doplňuje kopírování prodejů tradera: vybere vklad při take_profit_x, pojistí
+        proti propadu (stop_loss_pct, i když bot prodej tradera nezachytí – např. když
+        trader tokeny přesune jinam) a zavře zapomenuté pozice (max_hold_hours)."""
+        for pos in list(self.state.positions.values()):
+            try:
+                self._check_exit(pos)
+            except SkipTrade as exc:
+                self.notifier.send(f"⚠️ Vlastní výstup {short(pos.mint)} se nepovedl: {exc}")
+            except Exception as exc:  # jedna pozice nesmí zastavit ostatní
+                log.error("Kontrola výstupu %s selhala: %s", short(pos.mint), exc)
+            finally:
+                self.state.save()
+
+    def _check_exit(self, pos: Position) -> None:
+        cfg = self.cfg
+        age_h = (self.now() - pos.opened_at) / 3600
+        if cfg.max_hold_hours > 0 and age_h >= cfg.max_hold_hours:
+            self.notifier.send(f"⌛ {short(pos.mint)} držím {age_h:.0f} h, prodávám (max_hold_hours)")
+            self.sell_position(pos, pos.token_raw, True, None, f"max. doba držení {cfg.max_hold_hours:g} h")
+            return
+        if cfg.take_profit_x <= 0 and cfg.stop_loss_pct <= 0:
+            return
+        if pos.cost_sol <= 0:
+            return
+        value = self.executor.position_value_sol(pos)
+        if value is None:
+            return
+        multiple = value / pos.cost_sol
+        if cfg.stop_loss_pct > 0 and multiple <= 1 - cfg.stop_loss_pct / 100:
+            self.notifier.send(f"🛑 Stop loss {short(pos.mint)}: {(multiple - 1) * 100:+.0f} %, prodávám vše")
+            self.sell_position(pos, pos.token_raw, True, None, f"stop loss {(multiple - 1) * 100:+.0f} %")
+        elif cfg.take_profit_x > 0 and not pos.take_profit_done and multiple >= cfg.take_profit_x:
+            share = cfg.take_profit_sell_pct / 100
+            self.notifier.send(
+                f"🎯 Take profit {short(pos.mint)}: {multiple:.1f}x, prodávám {cfg.take_profit_sell_pct:g} %"
+            )
+            full = share >= 0.999
+            self.sell_position(pos, pos.token_raw if full else int(pos.token_raw * share), full, None,
+                               f"take profit {multiple:.1f}x")
+            pos.take_profit_done = True  # až po úspěšném prodeji, jinak se zkusí znovu
 
     # --- riziko: rug check, denní limit, skóre traderů --------------------
 
@@ -244,33 +302,53 @@ class CopyBot:
     def check_rug(self, signal: SwapSignal) -> None:
         if not self.cfg.rug_checks:
             return
-        try:
-            account = self.rpc.get_account_info(signal.mint)
+        try:  # jedno rychlé opakování – nákup na to čeká
+            account = self.rpc.get_account_info(signal.mint, retries=1)
         except RpcError as exc:
-            log.warning("Rug check nešel provést (%s), pokračuji", exc)
-            return
+            raise SkipTrade(f"rug check nešel ověřit (RPC: {exc})") from exc
         risks = mint_risks(account)
         if risks:
             raise SkipTrade("riziko rug: " + ", ".join(risks))
 
-    def record_pnl(self, trader: Trader, pnl: float, closed: bool, position_pnl: float) -> None:
+    def check_holders(self, signal: SwapSignal) -> str:
+        """Přeskočí token, kde pár peněženek drží moc velký podíl (můžou kdykoli prodat).
+
+        Potřebuje indexované RPC metody (Helius). Veřejné RPC je odmítá – pak se kontrola
+        na 10 minut vypne a nákup projde."""
+        limit = self.cfg.max_top10_holders_pct
+        if limit <= 0 or self.now() < self._holders_off_until:
+            return ""
+        try:
+            holders, supply = self.rpc.token_holders(signal.mint)
+        except (RpcError, KeyError, TypeError, ValueError) as exc:
+            self._holders_off_until = self.now() + 600
+            log.warning("Držitele nejde zjistit (%s) – na veřejném RPC to nejde, s Helius ano", exc)
+            return ""
+        pct = top_holders_pct(holders, supply)
+        if pct is None:
+            return ""
+        if pct > limit:
+            raise SkipTrade(f"top 10 peněženek drží {pct:.0f} % tokenů (limit {limit:.0f} %)")
+        return f"top 10 drží {pct:.0f} %"
+
+    def record_pnl(self, trader_name: str, pnl: float, closed: bool, position_pnl: float) -> None:
         cfg, state = self.cfg, self.state
         state.realized_pnl_sol += pnl
         state.add_daily_pnl(self.day(), pnl)
-        score = state.score(trader.name)
+        score = state.score(trader_name)
         score.pnl_sol += pnl
         if closed:
             score.closed += 1
             score.wins += position_pnl > 0
 
-        if (cfg.trader_max_loss_sol > 0 and trader.name not in state.paused_traders
+        if (cfg.trader_max_loss_sol > 0 and trader_name not in state.paused_traders
                 and score.pnl_sol - score.loss_base_sol <= -cfg.trader_max_loss_sol):
             reason = (f"kopie ztratily {score.pnl_sol - score.loss_base_sol:+.3f} SOL "
                       f"(limit {cfg.trader_max_loss_sol})")
-            state.paused_traders[trader.name] = reason
+            state.paused_traders[trader_name] = reason
             self.notifier.send(
-                f"⏸️ Pozastavuji kopírování {trader.name}: {reason}. Otevřené pozice dál prodávám s ním. "
-                f"Znovu zapnout: zastav bota, python -m copytrader unpause {trader.name}, spusť bota"
+                f"⏸️ Pozastavuji kopírování {trader_name}: {reason}. Otevřené pozice dál prodávám s ním. "
+                f"Znovu zapnout: zastav bota, python -m copytrader unpause {trader_name}, spusť bota"
             )
         today = self.today_pnl()
         if (cfg.max_daily_loss_sol > 0 and today <= -cfg.max_daily_loss_sol
@@ -284,12 +362,27 @@ class CopyBot:
     # --- smyčka ----------------------------------------------------------
 
     def run_forever(self) -> None:
+        cfg = self.cfg
         names = ", ".join(t.name for t in self.traders)
         self.notifier.send(
-            f"🤖 Copytrader běží ({self.cfg.mode.upper()}) – sleduji: {names}. "
-            f"Nákup {self.cfg.buy_amount_sol} SOL na obchod."
+            f"🤖 Copytrader běží ({cfg.mode.upper()}) – sleduji: {names}. "
+            f"Nákup {cfg.buy_amount_sol} SOL na obchod."
         )
+        wake = threading.Event()
+        watcher = None
+        if cfg.use_websocket:
+            watcher = TradeWatcher(cfg.ws_url or ws_url_from_rpc(cfg.rpc_url),
+                                   [t.wallet for t in self.traders], wake)
+            watcher.start()
+        last_exit_check = 0.0
         while True:
             started = self.now()
+            wake.clear()
             self.poll_once()
-            time.sleep(max(0.0, self.cfg.poll_interval_sec - (self.now() - started)))
+            if self.now() - last_exit_check >= cfg.exit_check_sec:
+                self.check_exits()
+                last_exit_check = self.now()
+            # S websocketem stačí záložní dotaz jednou za čas, probudí nás zpráva o obchodu.
+            interval = FALLBACK_POLL_SEC if watcher and watcher.connected else cfg.poll_interval_sec
+            interval = min(interval, cfg.exit_check_sec)
+            wake.wait(max(0.0, interval - (self.now() - started)))

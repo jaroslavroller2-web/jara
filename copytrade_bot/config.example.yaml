@@ -5,7 +5,8 @@ mode: paper
 
 rpc_url: https://solana-rpc.publicnode.com   # zdarma, drží jen ~1,5 dne historie; nejrychlejší je Helius (.env RPC_URL)
 jupiter_url: https://lite-api.jup.ag/swap/v1
-poll_interval_sec: 2          # jak často kontrolovat peněženky
+poll_interval_sec: 2          # jak často kontrolovat peněženky (když websocket nejde)
+use_websocket: true           # obchod tradera zachytit hned (~0.5 s) místo čekání na další kontrolu
 
 # --- Nákupy ---
 buy_amount_sol: 0.1           # kolik SOL dát do každého zkopírovaného nákupu
@@ -16,9 +17,13 @@ max_entry_premium_pct: 30     # nekupovat, když je cena už o víc než tolik %
 min_liquidity_usd: 10000      # nekupovat token, který má v poolech méně než $10k (DEX Screener). 0 = vypnuto. Nákupy na bonding curve (pump.fun) se nekontrolují
 require_liquidity_data: false # true = nekupovat, když DEX Screener likviditu nezná (nový pool, výpadek)
 rug_checks: true              # nekupovat, když tvůrce může dotisknout/zmrazit tokeny nebo má token nebezpečná rozšíření
-max_roundtrip_loss_pct: 20    # test prodejnosti: nekupovat, když by okamžitý prodej ztratil víc % (honeypot, daň). 0 = vypnuto
+max_roundtrip_loss_pct: 20    # test prodejnosti: nekupovat, když by okamžitý prodej ztratil (mimo skluz) víc % – honeypot, daň. 0 = vypnuto
+max_top10_holders_pct: 30     # nekupovat, když 10 největších peněženek (bez poolů) drží víc než 30 %. Jen s Helius RPC. 0 = vypnuto
 slippage_bps: 1500            # povolený skluz 15 % (memecoiny jsou divoké)
-priority_fee_lamports: 100000 # priority fee 0.0001 SOL, aby transakce prošla rychle (jen live)
+priority_fee_mode: dynamic     # dynamic = poplatek podle aktuálního provozu (jako profi terminály), fixed, jito
+priority_fee_max_lamports: 2000000  # strop pro dynamic: max 0.002 SOL za transakci
+priority_fee_lamports: 100000 # pevný poplatek pro mode fixed (0.0001 SOL)
+jito_tip_lamports: 500000     # tip pro mode jito (0.0005 SOL), transakce jde i přes Jito block engine
 
 # --- Řízení rizika ---
 max_open_positions: 10        # max. počet současně držených tokenů
@@ -26,6 +31,13 @@ max_total_sol: 1.0            # max. SOL vložených ve všech pozicích dohroma
 sol_reserve: 0.02             # tolik SOL vždy nechat v peněžence na poplatky
 max_daily_loss_sol: 0.3       # po realizované ztrátě 0.3 SOL za den do půlnoci nekupovat (prodeje dál). 0 = vypnuto
 trader_max_loss_sol: 0.3      # když kopie jednoho tradera ztratí 0.3 SOL, přestat ho kopírovat. 0 = vypnuto
+
+# --- Vlastní výstupy (navíc ke kopírování prodejů tradera) ---
+take_profit_x: 2.0            # při 2x prodat část ("vybrat vklad"). 0 = vypnuto
+take_profit_sell_pct: 50      # kolik % pozice při take_profit_x prodat (50 % při 2x = vklad zpět, zbytek zdarma)
+stop_loss_pct: 60             # pojistka: při ztrátě 60 % prodat vše (i když bot prodej tradera nezachytí). 0 = vypnuto
+max_hold_hours: 72            # pozici starší než 72 h prodat (zapomenuté / přesunuté tokeny). 0 = vypnuto
+exit_check_sec: 15            # jak často kontrolovat ceny otevřených pozic
 
 # --- Papírové obchodování ---
 paper_start_sol: 5.0          # simulovaný počáteční zůstatek
