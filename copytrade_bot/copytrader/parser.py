@@ -42,6 +42,7 @@ class SwapSignal:
     quote_amount: float  # kolik SOL/USD trader utratil (buy) nebo dostal (sell)
     sell_fraction: float = 0.0  # jakou část své pozice trader prodal (0–1)
     bonding_curve: bool = False  # obchod šel přes bonding curve launchpadu (token ještě nemá pool)
+    cash_before: float | None = None  # kolik měl trader před obchodem v měně obchodu (SOL nebo USD)
 
     @property
     def sol_amount(self) -> float | None:
@@ -118,6 +119,8 @@ def parse_swap(tx: dict, wallet: str, signature: str | None = None) -> SwapSigna
     if WSOL_MINT in token_deltas:
         sol_delta += token_deltas.pop(WSOL_MINT)[0]
 
+    sol_before = (meta["preBalances"][idx] + pre.get(WSOL_MINT, (0, 9))[0]) / LAMPORTS_PER_SOL
+    stable_before = sum(a / 10**d for m, (a, d) in pre.items() if m in STABLE_MINTS)
     stable_deltas = {m: token_deltas.pop(m) for m in list(token_deltas) if m in STABLE_MINTS}
     if len(token_deltas) != 1:
         return None  # žádný token, nebo token↔token swap – nekopírujeme
@@ -146,6 +149,7 @@ def parse_swap(tx: dict, wallet: str, signature: str | None = None) -> SwapSigna
         decimals=decimals,
         quote=quote,
         bonding_curve=not BONDING_CURVE_PROGRAMS.isdisjoint(_all_keys(tx)),
+        cash_before=sol_before if quote == "SOL" else stable_before,
     )
     if delta > 0 and quote_delta < 0:
         return SwapSignal(side="buy", token_amount_raw=delta, quote_amount=-quote_delta, **common)

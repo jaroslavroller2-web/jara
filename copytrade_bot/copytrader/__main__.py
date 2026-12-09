@@ -5,6 +5,7 @@
     python -m copytrader unpause JMENO    # znovu kopírovat pozastaveného tradera
     python -m copytrader add-trader JMENO ADRESA [--x UCET]  # přidat tradera (např. z kolscan.io)
     python -m copytrader reset-equity     # po vkladu/výběru nebo po vyhodnocení pojistky kapitálu
+    python -m copytrader risk [ADRESA]    # % účtu na obchod, risk/reward, kde trader seká ztráty
     python -m copytrader inspect WALLET   # ukáže poslední obchody peněženky (ověření)
     python -m copytrader stats            # kolik obchodů denně traderi dělají
 """
@@ -282,6 +283,21 @@ def cmd_stats(args) -> None:
         print(format_stats(name, summarize(signals, covered)) + "\n")
 
 
+def cmd_risk(args) -> None:
+    from .riskstats import format_risk, risk_profile
+
+    cfg = load_config(args.config)
+    rpc = SolanaRpc(args.rpc or cfg.rpc_url)
+    targets = [(args.wallet[:8], args.wallet)] if args.wallet else [
+        (t.name, t.wallet) for t in cfg.traders if t.enabled
+    ]
+    for name, wallet in targets:
+        print(f"Stahuji transakce {name} (může to pár minut trvat)…", flush=True)
+        signals, covered = collect_signals(rpc, wallet, args.days, args.max_tx,
+                                           progress=lambda n: print(f"  {n} transakcí…", flush=True))
+        print(format_risk(name, risk_profile(signals), covered) + "\n")
+
+
 def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S"
@@ -313,6 +329,12 @@ def main(argv: list[str] | None = None) -> None:
     st.add_argument("--max-tx", type=int, default=3000, help="max. transakcí na tradera")
     st.add_argument("--rpc")
     st.set_defaults(func=cmd_stats)
+    rk = sub.add_parser("risk", help="jak trader řídí riziko: %% účtu na obchod, risk/reward, kde seká ztráty")
+    rk.add_argument("wallet", nargs="?", help="jen tahle peněženka (jinak všichni z configu)")
+    rk.add_argument("--days", type=float, default=30)
+    rk.add_argument("--max-tx", type=int, default=5000, help="max. transakcí na tradera")
+    rk.add_argument("--rpc")
+    rk.set_defaults(func=cmd_risk)
     args = p.parse_args(argv)
     args.func(args)
 

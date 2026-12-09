@@ -80,6 +80,17 @@ Kolik obchodů traderi dělají (nákupy denně, velikosti, doba držení):
 python -m copytrader stats --days 7
 ```
 
+Jak trader řídí riziko – kolik % hotovosti dává do jednoho obchodu, poměr risk/reward
+(průměrná výhra : průměrná ztráta), úspěšnost, očekávaný výsledek na obchod a kde seká ztráty:
+
+```bash
+python -m copytrader risk --days 30
+```
+
+Měří se ze skutečných obchodů na blockchainu, ne z toho, co trader říká. Veřejné RPC drží
+jen ~1,5 dne historie – na 30 dní potřebuješ Helius (zdarma). Pod 30 uzavřených obchodů jsou
+čísla jen orientační.
+
 Podle výsledku nastav filtry. Postup je v [MEMECOIN_PLAYBOOK.md](MEMECOIN_PLAYBOOK.md),
 kapitola 8. Tamtéž najdeš základy memecoinů a případové studie.
 
