@@ -127,6 +127,12 @@ class CopyBot:
             raise SkipTrade(f"trader dal jen {signal.sol_amount:.3f} SOL (min {cfg.min_trader_buy_sol})")
         if signal.mint in self.state.positions:
             raise SkipTrade("tento token už držíme")
+        closed_at = self.state.closed_mints.get(signal.mint)
+        if cfg.rebuy_cooldown_min > 0 and closed_at and self.now() - closed_at < cfg.rebuy_cooldown_min * 60:
+            raise SkipTrade(
+                f"token jsme prodali před {(self.now() - closed_at) / 60:.0f} min, znovu nekupuji "
+                f"(rebuy_cooldown_min {cfg.rebuy_cooldown_min:g})"
+            )
         if len(self.state.positions) >= cfg.max_open_positions:
             raise SkipTrade(f"limit {cfg.max_open_positions} otevřených pozic")
         if self.state.invested_sol + cfg.buy_amount_sol > cfg.max_total_sol + 1e-9:
@@ -232,13 +238,42 @@ class CopyBot:
         self.notifier.send(f"🔴 {trader.name} PRODAL {pct:.0f} % pozice {short(signal.mint)}")
         full_exit = signal.sell_fraction >= 0.99
         amount = pos.token_raw if full_exit else int(pos.token_raw * signal.sell_fraction)
-        self.sell_position(pos, amount, full_exit, signal, f"{pct:.0f}% pozice tradera")
+        first_sell = not pos.trader_sold
+        pos.trader_sold = True
+        pnl = self.sell_position(pos, amount, full_exit, signal, f"{pct:.0f}% pozice tradera")
+        if first_sell:
+            self.check_quick_dump(trader, pos, signal, pnl)
+
+    def check_quick_dump(self, trader: Trader, pos: Position, signal: SwapSignal, pnl: float | None) -> None:
+        """Hlídá tradery, kteří prodávají hned, jak je kopírovači nakoupí.
+
+        Když trader prodá do quick_dump_sec po naší kopii a my na tom proděláme, je to
+        „rychlý prodej“. Několik takových z posledních 10 kopií znamená, že na kopírovačích
+        vydělává (nebo je pro nás moc rychlý) – bot ho pozastaví."""
+        cfg = self.cfg
+        sold_at = signal.block_time or self.now()
+        quick = pnl is not None and pnl < 0 and sold_at - pos.opened_at <= cfg.quick_dump_sec
+        count = self.state.score(trader.name).note_exit(quick)
+        if quick:
+            log.info("%s prodal %s %.0f s po naší kopii se ztrátou", trader.name, short(pos.mint),
+                     sold_at - pos.opened_at)
+        if (cfg.max_quick_dumps > 0 and count >= cfg.max_quick_dumps
+                and trader.name not in self.state.paused_traders):
+            reason = (f"{count}× z posledních 10 kopií prodal do {cfg.quick_dump_sec:g} s po našem nákupu "
+                      "a my prodělali (prodává do kopírovačů?)")
+            self.state.paused_traders[trader.name] = reason
+            self.notifier.send(
+                f"⏸️ Pozastavuji kopírování {trader.name}: {reason}. "
+                f"Znovu zapnout: zastav bota, python -m copytrader unpause {trader.name}, spusť bota"
+            )
 
     def sell_position(self, pos: Position, amount: int, full_exit: bool,
-                      signal: SwapSignal | None, note: str) -> None:
-        """Prodá `amount` tokenů z pozice a zaúčtuje zisk/ztrátu (kopie i vlastní výstupy)."""
+                      signal: SwapSignal | None, note: str) -> float | None:
+        """Prodá `amount` tokenů z pozice a zaúčtuje zisk/ztrátu (kopie i vlastní výstupy).
+
+        Vrací zisk/ztrátu tohoto prodeje v SOL (None, když se nic neprodávalo)."""
         if amount <= 0:
-            return
+            return None
         fill = self.executor.sell(pos, amount, signal)
         sold = min(fill.token_raw, pos.token_raw)
         closed = full_exit or fill.wallet_empty or sold >= pos.token_raw
@@ -253,6 +288,7 @@ class CopyBot:
         pos.realized_pnl_sol += pnl
         if closed:
             self.state.positions.pop(pos.mint, None)
+            self.remember_closed(pos.mint)
         self.record_pnl(pos.trader, pnl, closed, pos.realized_pnl_sol)
 
         log_trade(self.cfg.state_dir, {
@@ -267,6 +303,15 @@ class CopyBot:
             f"za {fill.sol:.3f} SOL ({sign}{pnl:.3f} SOL, {note}). Celkem realizováno: "
             f"{self.state.realized_pnl_sol:+.3f} SOL"
         )
+        return pnl
+
+    def remember_closed(self, mint: str) -> None:
+        """Zapamatuje si prodaný token kvůli rebuy_cooldown_min (staré záznamy zahodí)."""
+        now = self.now()
+        keep = max(self.cfg.rebuy_cooldown_min * 60, 0)
+        self.state.closed_mints = {m: t for m, t in self.state.closed_mints.items() if now - t < keep}
+        if keep:
+            self.state.closed_mints[mint] = now
 
     # --- vlastní výstupy: take profit, stop loss, max. doba držení ---------
 

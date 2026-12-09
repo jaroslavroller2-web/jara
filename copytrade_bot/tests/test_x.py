@@ -41,12 +41,15 @@ def test_parse_search_counts_engagement_authors_and_age():
     assert b.posts == 2 and b.engagement == 18
     assert b.top_authors == [("big", 45_000), ("small", 300)]
     assert b.newest_age_min == pytest.approx(10)  # časy jsou v UTC
-    assert "@big (45k)" in b.summary() and "2 příspěvků" in b.summary()
+    assert "@big (45k)" in b.summary() and "2 příspěvků" in b.summary() and not b.more
+    full = dict(search_payload(), meta={"result_count": 2, "next_token": "abc"})
+    assert "2+ příspěvků" in parse_search(full, NOW).summary()
 
 
 def test_empty_search():
     b = parse_search({"meta": {"result_count": 0}}, NOW)
-    assert b.posts == 0 and "nikdo nepíše" in b.summary()
+    assert b.posts == 0 and "za poslední hodinu nikdo nepíše" in b.summary()
+    assert "za poslední 15 min" in parse_search({}, NOW, lookback_min=15).summary()
 
 
 class FakeResponse:
@@ -91,7 +94,7 @@ class FakeX:
         self.done.set()
         if self.fail:
             raise XError("HTTP 429")
-        return XBuzz(12, 340, [("caller", 120_000)], 3)
+        return XBuzz(12, 340, [("caller", 120_000)], 3, more=True)
 
 
 def test_buy_notification_has_x_links_and_report_logs(tmp_path):
@@ -129,14 +132,14 @@ def test_config_reads_x_handle_and_token(tmp_path, monkeypatch):
 
 
 class QuietRpc:
-    def __init__(self, url):
-        pass
+    def __init__(self, url, retries=4):
+        self.url = url
 
     def signatures_for_address(self, wallet, limit=20):
         return [{"signature": "s1", "err": None}]
 
-    def get_transaction(self, sig):
-        return None
+    def get_transaction(self, sig, attempts=5):
+        return {"meta": None, "transaction": {"message": {"accountKeys": []}}}
 
 
 def test_add_trader_appends_and_rejects_duplicates(tmp_path, monkeypatch, capsys):
@@ -166,3 +169,75 @@ def test_add_trader_to_empty_list_and_rpc_down(tmp_path, monkeypatch, capsys):
     cli.main(["--config", str(p), "add-trader", "orangie", ORANGIE])
     assert "nejde ověřit" in capsys.readouterr().out
     assert [t.name for t in load_config(p).traders] == ["orangie"]
+
+
+OTHER = "DfMxre4cKmvogbLrPigxmibVTTQDuzjdXojWzjCXXhzj"
+
+
+@pytest.mark.parametrize("text", [
+    "traders: []\nstate_dir: state\n",
+    f"traders:\n  - name: euris\n    wallet: {OTHER}\nstate_dir: state  # komentář\n",
+    f"traders:\n- name: euris\n  wallet: {OTHER}\n\n# konec\nmode: paper\n",
+    f"traders:\n    - name: euris\n      wallet: {OTHER}\n      # x: euris\nmode: paper\n",
+    "# traders: tady budou\nstate_dir: state\n",
+    "state_dir: state\n",
+    "traders:\nmode: paper\n",
+])
+def test_add_trader_keeps_config_valid_in_any_layout(tmp_path, monkeypatch, text):
+    monkeypatch.setattr(cli, "SolanaRpc", QuietRpc)
+    p = tmp_path / "config.yaml"
+    p.write_text(text)
+    import yaml
+    before = yaml.safe_load(text) or {}
+    cli.main(["--config", str(p), "add-trader", "orangie", ORANGIE, "--x", "12345678"])
+    after = yaml.safe_load(p.read_text())
+    assert {k: v for k, v in after.items() if k != "traders"} == {k: v for k, v in before.items() if k != "traders"}
+    assert after["traders"][-1] == {"name": "orangie", "wallet": ORANGIE, "enabled": True, "x": "12345678"}
+    assert load_config(p).traders[-1].x == "12345678"  # čistě číselný účet nesmí shodit config
+    assert "# " in p.read_text() or "#" not in text  # komentáře zůstaly
+
+
+def test_add_trader_refuses_flow_style_and_bad_names(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "SolanaRpc", QuietRpc)
+    p = tmp_path / "config.yaml"
+    original = f"traders: [{{name: euris, wallet: {OTHER}}}]\n"
+    p.write_text(original)
+    with pytest.raises(SystemExit, match="nic jsem nezměnil|ručně"):
+        cli.main(["--config", str(p), "add-trader", "orangie", ORANGIE])
+    assert p.read_text() == original
+    for bad in ("a: b", "yes no", "foo #x", "", "@x"):
+        with pytest.raises(SystemExit, match="Jméno tradera"):
+            cli.main(["--config", str(p), "add-trader", bad, ORANGIE])
+    with pytest.raises(SystemExit, match="Účet na X"):
+        cli.main(["--config", str(p), "add-trader", "ok", ORANGIE, "--x", "https://x.com/foo"])
+    assert p.read_text() == original
+
+
+def test_add_trader_uses_rpc_url_from_env_file(tmp_path, monkeypatch):
+    seen = []
+
+    class Spy(QuietRpc):
+        def __init__(self, url, retries=4):
+            seen.append(url)
+
+    monkeypatch.setattr(cli, "SolanaRpc", Spy)
+    monkeypatch.delenv("RPC_URL", raising=False)
+    (tmp_path / ".env").write_text("RPC_URL=https://example-helius.invalid/?api-key=x\n")
+    p = tmp_path / "config.yaml"
+    p.write_text("traders: []\n")
+    cli.main(["--config", str(p), "add-trader", "orangie", ORANGIE])
+    assert seen == ["https://example-helius.invalid/?api-key=x"]
+    monkeypatch.delenv("RPC_URL", raising=False)
+
+
+def test_unfetchable_history_does_not_claim_wallet_is_idle(tmp_path, monkeypatch, capsys):
+    class Missing(QuietRpc):
+        def get_transaction(self, sig, attempts=5):
+            return None
+
+    monkeypatch.setattr(cli, "SolanaRpc", Missing)
+    p = tmp_path / "config.yaml"
+    p.write_text("traders: []\n")
+    cli.main(["--config", str(p), "add-trader", "orangie", ORANGIE])
+    out = capsys.readouterr().out
+    assert "1 nešlo načíst" in out and "Pozor" not in out

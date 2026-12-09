@@ -20,6 +20,7 @@ class Position:
     trader_entry_signature: str | None = None
     realized_pnl_sol: float = 0.0  # zisk/ztráta z dosavadních částečných prodejů
     take_profit_done: bool = False  # vlastní take profit (take_profit_x) už proběhl
+    trader_sold: bool = False  # trader už z pozice prodával (rychlý prodej se hodnotí jen poprvé)
 
     @property
     def token_amount(self) -> float:
@@ -37,6 +38,7 @@ class State:
     trader_stats: dict[str, "TraderScore"] = field(default_factory=dict)
     paused_traders: dict[str, str] = field(default_factory=dict)  # jméno -> důvod
     daily_limit_notified: str = ""  # den, kdy už přišlo oznámení o denním limitu
+    closed_mints: dict[str, float] = field(default_factory=dict)  # mint -> kdy jsme pozici uzavřeli
 
     @classmethod
     def load(cls, state_dir: str | Path, paper_start_sol: float) -> "State":
@@ -54,6 +56,7 @@ class State:
             trader_stats={n: TraderScore(**s) for n, s in raw.get("trader_stats", {}).items()},
             paused_traders=raw.get("paused_traders", {}),
             daily_limit_notified=raw.get("daily_limit_notified", ""),
+            closed_mints=raw.get("closed_mints", {}),
         )
 
     def save(self) -> None:
@@ -70,6 +73,7 @@ class State:
                     "trader_stats": {n: asdict(s) for n, s in self.trader_stats.items()},
                     "paused_traders": self.paused_traders,
                     "daily_limit_notified": self.daily_limit_notified,
+                    "closed_mints": self.closed_mints,
                 },
                 indent=2,
             )
@@ -99,6 +103,14 @@ class TraderScore:
     wins: int = 0  # z toho se ziskem
     pnl_sol: float = 0.0  # realizovaný zisk/ztráta z kopií
     loss_base_sol: float = 0.0  # pnl_sol v okamžiku posledního unpause (limit ztráty se měří od něj)
+    quick_dumps: int = 0  # kolikrát trader prodal hned po naší kopii a my prodělali (celkem)
+    recent_exits: list[bool] = field(default_factory=list)  # posledních 10 kopií: byl to rychlý prodej?
+
+    def note_exit(self, quick_dump: bool) -> int:
+        """Zapíše, jak trader z kopírované pozice poprvé prodal; vrátí počet rychlých z posledních 10."""
+        self.quick_dumps += quick_dump
+        self.recent_exits = (self.recent_exits + [quick_dump])[-10:]
+        return sum(self.recent_exits)
 
     @property
     def winrate(self) -> float | None:

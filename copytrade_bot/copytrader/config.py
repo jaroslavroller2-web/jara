@@ -50,6 +50,9 @@ class Config:
     sol_reserve: float = 0.02
     max_daily_loss_sol: float = 0.3  # po takové realizované ztrátě za den už nekupovat, 0 = vypnuto
     trader_max_loss_sol: float = 0.3  # tradera, na jehož kopiích ztratíme tolik, pozastavit, 0 = vypnuto
+    rebuy_cooldown_min: float = 240.0  # token, který jsme prodali, tolik minut znovu nekupovat, 0 = vypnuto
+    quick_dump_sec: float = 60.0  # trader prodal do tolika s po našem nákupu a my prodělali = „prodej do kopírovačů“
+    max_quick_dumps: int = 3  # tolik takových prodejů z posledních 10 kopií = tradera pozastavit, 0 = vypnuto
 
     # Vlastní výstupy (jako profíci) – navíc ke kopírování prodejů tradera
     take_profit_x: float = 2.0  # při kolikanásobku vybrat část zisku, 0 = vypnuto
@@ -102,8 +105,8 @@ def load_config(path: str | Path = "config.yaml") -> Config:
     raw = yaml.safe_load(path.read_text()) or {}
 
     traders = [
-        Trader(name=t["name"], wallet=t["wallet"].strip(), enabled=t.get("enabled", True),
-               x=(t.get("x") or "").lstrip("@") or None)
+        Trader(name=str(t["name"]), wallet=t["wallet"].strip(), enabled=t.get("enabled", True),
+               x=str(t["x"]).lstrip("@") if t.get("x") not in (None, "", False) else None)
         for t in raw.pop("traders", []) or []
     ]
     known = set(Config.__dataclass_fields__)

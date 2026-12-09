@@ -218,6 +218,8 @@ Až budeš mít aspoň pár týdnů papírových výsledků a budou kladné:
 | `priority_fee_mode` | `dynamic` (výchozí): poplatek odhadne Jupiter podle aktuálního provozu, se stropem `priority_fee_max_lamports`. `jito`: tip validátorům přes Jito, transakce jde i do Jito block engine (rychlejší při návalu). `fixed`: pevný `priority_fee_lamports` |
 | `max_daily_loss_sol` | denní limit ztráty: když realizovaná ztráta za dnešek (místní čas) dosáhne tolika SOL, bot do půlnoci nekupuje. Prodeje kopíruje dál. Počítá jen uzavřené obchody, ne propad otevřených pozic |
 | `trader_max_loss_sol` | když kopie jednoho tradera ztratí tolik SOL, bot ho pozastaví (viz `status` a `unpause`) |
+| `rebuy_cooldown_min` | prodaný token tolik minut (výchozí 240) znovu nekupovat, ani když ho trader koupí znovu. Orangie sám přiznal, že ztrácí právě opakovaným nákupem coinu, na kterém už vydělal ([X](https://x.com/orangie/status/1841682922987831606)) |
+| `quick_dump_sec`, `max_quick_dumps` | když trader z naší kopie poprvé prodá do 60 s po našem nákupu a my na tom proděláme, je to „rychlý prodej“. 3 z posledních 10 kopií = bot ho pozastaví (může prodávat do kopírovačů, nebo je na kopírování moc rychlý). Počet je ve `status` ve sloupci „rychlé“ |
 | `x_max_results`, `x_lookback_min` | kontrola na X po nákupu (jen s `X_BEARER_TOKEN`): kolik příspěvků načíst (10–100) a za kolik minut zpět |
 
 ## Co používají profíci a co z toho bot umí
@@ -233,6 +235,7 @@ Až budeš mít aspoň pár týdnů papírových výsledků a budou kladné:
 | koncentrace držitelů (GMGN, Bubblemaps) | ano, `max_top10_holders_pct` (s Helius) |
 | vybrat vklad při 2x, stop loss, max. doba držení | ano, `take_profit_x`, `stop_loss_pct`, `max_hold_hours` |
 | denní limit ztráty, skóre traderů | ano, `max_daily_loss_sol`, `trader_max_loss_sol`, `status` |
+| nekupovat znovu po prodeji, odhalit tradera, který prodává do kopírovačů | ano, `rebuy_cooldown_min`, `max_quick_dumps` |
 | sociální signály z X | ano: odkaz na hledání v každém oznámení zdarma; s `X_BEARER_TOKEN` po nákupu i počet příspěvků, reakcí a autorů (~0,05 $ za kontrolu) |
 | žebříček traderů (Kolscan, GMGN) | ručně: vybereš na webu, přidáš `add-trader` (Kolscan automatizaci zakazuje) |
 | Geyser/gRPC stream, vlastní node, co-location | ne: stovky $ měsíčně, pro malý kapitál se nevyplatí |

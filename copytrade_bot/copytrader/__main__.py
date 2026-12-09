@@ -10,7 +10,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
+import re
 import sys
 from datetime import datetime
 
@@ -82,20 +84,21 @@ def cmd_status(args) -> None:
 
 def print_scorecard(cfg, state) -> None:
     names = [t.name for t in cfg.traders] + [n for n in state.trader_stats if n not in {t.name for t in cfg.traders}]
-    print(f"\n{'trader':<12}{'kopií':>7}{'přeskoč.':>9}{'uzavř.':>8}{'úspěš.':>8}{'P/L SOL':>10}  stav")
+    print(f"\n{'trader':<12}{'kopií':>7}{'přeskoč.':>9}{'uzavř.':>8}{'úspěš.':>8}{'P/L SOL':>10}{'rychlé':>8}  stav")
     for name in names:
         s = state.trader_stats.get(name)
         if s is None:
-            s_copied = s_skipped = s_closed = 0
+            s_copied = s_skipped = s_closed = dumps = 0
             win, pnl = "-", 0.0
         else:
             s_copied, s_skipped, s_closed = s.copied, s.skipped, s.closed
             win = "-" if s.winrate is None else f"{s.winrate * 100:.0f} %"
             pnl = s.pnl_sol
+            dumps = s.quick_dumps
         enabled = next((t.enabled for t in cfg.traders if t.name == name), False)
         status = ("POZASTAVEN: " + state.paused_traders[name]) if name in state.paused_traders else (
             "sleduji" if enabled else "vypnutý v configu")
-        print(f"{name:<12}{s_copied:>7}{s_skipped:>9}{s_closed:>8}{win:>8}{pnl:>+10.4f}  {status}")
+        print(f"{name:<12}{s_copied:>7}{s_skipped:>9}{s_closed:>8}{win:>8}{pnl:>+10.4f}{dumps:>8}  {status}")
 
 
 def cmd_unpause(args) -> None:
@@ -108,20 +111,64 @@ def cmd_unpause(args) -> None:
     score = state.trader_stats.get(args.trader)
     if score is not None:
         score.loss_base_sol = score.pnl_sol  # limit ztráty se počítá znovu od teď
+        score.recent_exits = []  # rychlé prodeje taky
     state.save()
     print(f"{args.trader} znovu kopíruji, limit ztráty se počítá od teď. Spusť bota.")
 
 
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+X_HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
+
+
+def add_trader_text(text: str, entry: dict) -> str:
+    """Vloží tradera do textu config.yaml na konec seznamu `traders:`.
+
+    Komentáře a zbytek souboru nechá být. Výsledek se před zápisem ověří (viz
+    cmd_add_trader), takže neobvyklý zápis souboru skončí chybou, ne rozbitým configem."""
+    lines = text.splitlines()
+    key = next((i for i, ln in enumerate(lines) if re.match(r"^traders:\s*(\[\s*\])?\s*(#.*)?$", ln)), None)
+    if key is None and any(re.match(r"^traders:", ln) for ln in lines):
+        raise ValueError("seznam traders: je v configu zapsaný na jednom řádku – doplň tradera ručně")
+    if key is None:
+        lines += ["traders:"]
+        key = len(lines) - 1
+    else:
+        lines[key] = "traders:"  # i z "traders: []"
+    # konec bloku: první další řádek bez odsazení, který není komentář ani položka "- " na nule
+    end, indent = key + 1, None
+    for i in range(key + 1, len(lines)):
+        ln = lines[i]
+        if not ln.strip() or ln.lstrip().startswith("#"):
+            continue
+        if ln[0] not in " -":
+            break
+        if indent is None and ln.lstrip().startswith("- "):
+            indent = len(ln) - len(ln.lstrip())
+        end = i + 1
+    pad = " " * (2 if indent is None else indent)
+    item = [f"{pad}- {k}: {json.dumps(v, ensure_ascii=False)}" if n == 0 else f"{pad}  {k}: {json.dumps(v, ensure_ascii=False)}"
+            for n, (k, v) in enumerate(entry.items())]
+    return "\n".join(lines[:end] + item + lines[end:]) + "\n"
+
+
 def cmd_add_trader(args) -> None:
     """Přidá tradera (např. z kolscan.io – adresu zkopíruješ ručně) do config.yaml."""
+    import os
     from pathlib import Path
 
     import yaml
     from solders.pubkey import Pubkey
 
+    from .config import load_dotenv
+
     path = Path(args.config)
     if not path.exists():
         raise SystemExit(f"Chybí {path}. Nejdřív: cp config.example.yaml {path}")
+    if not NAME_RE.match(args.name):
+        raise SystemExit("Jméno tradera: jen písmena, číslice, _ . - (max 32 znaků), např. cupsey")
+    handle = (args.x or "").lstrip("@") or None
+    if handle and not X_HANDLE_RE.match(handle):
+        raise SystemExit("Účet na X: 1–15 znaků, jen písmena, číslice a _ (bez https://x.com/)")
     wallet = args.wallet.strip()
     try:
         key = Pubkey.from_string(wallet)
@@ -129,38 +176,53 @@ def cmd_add_trader(args) -> None:
         raise SystemExit(f"'{wallet}' není platná Solana adresa")
     if not key.is_on_curve():
         print("Pozor: tahle adresa je účet programu (pool, token…), ne peněženka tradera.")
-    raw = yaml.safe_load(path.read_text()) or {}
+
+    text = path.read_text()
+    raw = yaml.safe_load(text) or {}
     traders = raw.get("traders") or []
     for t in traders:
-        if t.get("wallet", "").strip() == wallet or t.get("name") == args.name:
+        if str(t.get("wallet", "")).strip() == wallet or str(t.get("name")) == args.name:
             raise SystemExit(f"Už v configu je: {t.get('name')} {t.get('wallet')}")
 
-    rpc = SolanaRpc(args.rpc or raw.get("rpc_url") or "https://solana-rpc.publicnode.com")
+    load_dotenv(path.parent / ".env")
+    rpc = SolanaRpc(args.rpc or os.environ.get("RPC_URL") or raw.get("rpc_url")
+                    or "https://solana-rpc.publicnode.com", retries=1)
+    swaps = None
     try:
-        sigs = rpc.signatures_for_address(wallet, limit=20)
-        swaps = sum(
-            1 for s in sigs
-            if s.get("err") is None and (tx := rpc.get_transaction(s["signature"]))
-            and parse_swap(tx, wallet, s["signature"])
-        )
-        print(f"Posledních {len(sigs)} transakcí, z toho {swaps} obchodů s tokeny.")
+        sigs = [s for s in rpc.signatures_for_address(wallet, limit=20) if s.get("err") is None]
+        swaps = missing = 0
+        for s in sigs:
+            tx = rpc.get_transaction(s["signature"], attempts=1)
+            if tx is None:
+                missing += 1
+            elif parse_swap(tx, wallet, s["signature"]):
+                swaps += 1
+        extra = f" ({missing} nešlo načíst)" if missing else ""
+        print(f"Posledních {len(sigs)} úspěšných transakcí{extra}, z toho {swaps} obchodů s tokeny.")
+        if swaps == 0 and missing:
+            swaps = None  # neznámé – nevarovat zbytečně
     except Exception as exc:  # kontrola je jen orientační – přidat jde i bez ní
         print(f"Historii peněženky teď nejde ověřit ({exc}).")
-        swaps = None
     if swaps == 0:
         print("Pozor: peněženka teď sama neobchoduje (může to být jen „výkladní“ adresa). "
               "Ověř ji: python -m copytrader inspect " + wallet)
 
-    text = path.read_text()
-    if "traders: []" in text:
-        text = text.replace("traders: []", "traders:")
-    elif "traders:" not in text:
-        text = text.rstrip("\n") + "\ntraders:\n"
-    entry = f"  - name: {args.name}\n    wallet: {wallet}\n    enabled: true\n"
-    if args.x:
-        entry += f"    x: {args.x.lstrip('@')}\n"
-    path.write_text(text.rstrip("\n") + "\n" + entry)
-    yaml.safe_load(path.read_text())  # musí to dál jít načíst
+    entry = {"name": args.name, "wallet": wallet, "enabled": True}
+    if handle:
+        entry["x"] = handle
+    try:
+        new_text = add_trader_text(text, entry)
+        parsed = yaml.safe_load(new_text) or {}
+    except (ValueError, yaml.YAMLError) as exc:
+        raise SystemExit(f"config.yaml se nepodařilo upravit ({exc}). Přidej tradera ručně, nic jsem nezměnil.")
+    expected = {k: v for k, v in raw.items() if k != "traders"}
+    if ({k: v for k, v in parsed.items() if k != "traders"} != expected
+            or (parsed.get("traders") or []) != list(traders) + [entry]):
+        raise SystemExit("config.yaml má neobvyklý tvar, úprava by ho změnila jinak, než má. "
+                         "Přidej tradera ručně, nic jsem nezměnil.")
+    tmp = path.with_suffix(".yaml.tmp")
+    tmp.write_text(new_text)
+    os.replace(tmp, path)
     print(f"Přidán {args.name}. Když bot běží, restartuj ho.")
 
 

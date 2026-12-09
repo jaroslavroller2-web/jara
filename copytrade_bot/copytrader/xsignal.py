@@ -31,13 +31,16 @@ class XBuzz:
     engagement: int  # součet lajků, retweetů, odpovědí a citací
     top_authors: list[tuple[str, int]] = field(default_factory=list)  # (@jméno, sledující)
     newest_age_min: float | None = None  # jak starý je nejnovější příspěvek
+    more: bool = False  # X má další příspěvky, načetli jsme jen max_results
+    lookback_min: int = 60
 
     def summary(self) -> str:
         if not self.posts:
-            return "na X o něm za poslední hodinu nikdo nepíše"
+            window = "hodinu" if self.lookback_min == 60 else f"{self.lookback_min} min"
+            return f"na X o něm za poslední {window} nikdo nepíše"
         who = ", ".join(f"@{u} ({f / 1000:.0f}k)" if f >= 1000 else f"@{u} ({f})" for u, f in self.top_authors[:3])
         age = f", poslední před {self.newest_age_min:.0f} min" if self.newest_age_min is not None else ""
-        return f"{self.posts}{'+' if self.posts >= 10 else ''} příspěvků, {self.engagement} reakcí{age}; píšou: {who}"
+        return f"{self.posts}{'+' if self.more else ''} příspěvků, {self.engagement} reakcí{age}; píšou: {who}"
 
 
 def build_query(mint: str, symbol: str | None) -> str:
@@ -47,7 +50,7 @@ def build_query(mint: str, symbol: str | None) -> str:
     return q + " -is:retweet"
 
 
-def parse_search(data: dict, now: float) -> XBuzz:
+def parse_search(data: dict, now: float, lookback_min: int = 60) -> XBuzz:
     posts = data.get("data") or []
     users = {u["id"]: u for u in (data.get("includes") or {}).get("users", [])}
     engagement = 0
@@ -64,7 +67,9 @@ def parse_search(data: dict, now: float) -> XBuzz:
         if u:
             authors[u.get("username", "?")] = int((u.get("public_metrics") or {}).get("followers_count") or 0)
     top = sorted(authors.items(), key=lambda a: -a[1])
-    return XBuzz(len(posts), engagement, top, None if newest is None else max(0.0, (now - newest) / 60))
+    more = bool((data.get("meta") or {}).get("next_token"))
+    return XBuzz(len(posts), engagement, top, None if newest is None else max(0.0, (now - newest) / 60),
+                 more, lookback_min)
 
 
 class XClient:
@@ -92,7 +97,7 @@ class XClient:
             raise XError(str(exc)) from exc
         if r.status_code != 200:
             raise XError(f"HTTP {r.status_code}: {str(data)[:200]}")
-        return parse_search(data, now)
+        return parse_search(data, now, self.lookback_min)
 
 
 def log_signal(state_dir: str | Path, row: dict) -> None:

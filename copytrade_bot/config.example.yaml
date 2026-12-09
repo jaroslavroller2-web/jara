@@ -31,6 +31,9 @@ max_total_sol: 1.0            # max. SOL vložených ve všech pozicích dohroma
 sol_reserve: 0.02             # tolik SOL vždy nechat v peněžence na poplatky
 max_daily_loss_sol: 0.3       # po realizované ztrátě 0.3 SOL za den do půlnoci nekupovat (prodeje dál). 0 = vypnuto
 trader_max_loss_sol: 0.3      # když kopie jednoho tradera ztratí 0.3 SOL, přestat ho kopírovat. 0 = vypnuto
+rebuy_cooldown_min: 240       # prodaný token 4 hodiny znovu nekupovat (ani když ho trader koupí znovu). 0 = vypnuto
+quick_dump_sec: 60            # trader prodal do 60 s po naší kopii a my prodělali = „prodej do kopírovačů“
+max_quick_dumps: 3            # 3 takové prodeje z posledních 10 kopií = tradera pozastavit. 0 = vypnuto
 
 # --- Vlastní výstupy (navíc ke kopírování prodejů tradera) ---
 take_profit_x: 2.0            # při 2x prodat část ("vybrat vklad"). 0 = vypnuto
