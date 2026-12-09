@@ -47,11 +47,13 @@ class SolanaRpc:
     # --- pohodlné obálky -------------------------------------------------
 
     def signatures_for_address(
-        self, address: str, limit: int = 20, until: str | None = None
+        self, address: str, limit: int = 20, until: str | None = None, before: str | None = None
     ) -> list[dict]:
         opts: dict[str, Any] = {"limit": limit, "commitment": "confirmed"}
         if until:
             opts["until"] = until
+        if before:
+            opts["before"] = before
         return self.call("getSignaturesForAddress", [address, opts]) or []
 
     def get_transaction(self, signature: str, attempts: int = 5) -> dict | None:

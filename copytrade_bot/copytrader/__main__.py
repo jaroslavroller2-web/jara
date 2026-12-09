@@ -3,6 +3,7 @@
     python -m copytrader run              # spustí bota
     python -m copytrader status           # otevřené pozice a zisk/ztráta
     python -m copytrader inspect WALLET   # ukáže poslední obchody peněženky (ověření)
+    python -m copytrader stats            # kolik obchodů denně traderi dělají
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from .notify import Notifier
 from .parser import LAMPORTS_PER_SOL, parse_swap
 from .rpc import SolanaRpc
 from .state import State
+from .stats import collect_signals, format_stats, summarize
 
 
 def cmd_run(args) -> None:
@@ -91,6 +93,23 @@ def cmd_inspect(args) -> None:
     print(f"\nNalezeno {swaps} obchodů s tokeny.")
 
 
+def cmd_stats(args) -> None:
+    cfg = load_config(args.config)
+    rpc = SolanaRpc(args.rpc or cfg.rpc_url)
+    targets = [(args.wallet[:8], args.wallet)] if args.wallet else [
+        (t.name, t.wallet) for t in cfg.traders if t.enabled
+    ]
+    for name, wallet in targets:
+        print(f"Stahuji transakce {name} (může to pár minut trvat)…", flush=True)
+        signals, covered = collect_signals(
+            rpc, wallet, args.days, args.max_tx,
+            progress=lambda n: print(f"  {n} transakcí…", flush=True),
+        )
+        if covered < args.days - 0.01:
+            print(f"  Pozor: limit --max-tx {args.max_tx} pokryl jen {covered:.1f} dne.")
+        print(format_stats(name, summarize(signals, covered)) + "\n")
+
+
 def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S"
@@ -105,6 +124,12 @@ def main(argv: list[str] | None = None) -> None:
     ins.add_argument("--limit", type=int, default=30)
     ins.add_argument("--rpc")
     ins.set_defaults(func=cmd_inspect)
+    st = sub.add_parser("stats", help="kolik obchodů denně traderi dělají")
+    st.add_argument("wallet", nargs="?", help="jen tahle peněženka (jinak všichni z configu)")
+    st.add_argument("--days", type=float, default=7)
+    st.add_argument("--max-tx", type=int, default=3000, help="max. transakcí na tradera")
+    st.add_argument("--rpc")
+    st.set_defaults(func=cmd_stats)
     args = p.parse_args(argv)
     args.func(args)
 

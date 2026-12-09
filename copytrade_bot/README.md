@@ -60,6 +60,15 @@ python -m copytrader status
 
 Všechny obchody se zapisují do `state/trades.csv`, otevírá se v Excelu.
 
+Kolik obchodů traderi dělají (nákupy denně, velikosti, doba držení):
+
+```bash
+python -m copytrader stats --days 7
+```
+
+Podle výsledku nastav filtry. Postup je v [MEMECOIN_PLAYBOOK.md](MEMECOIN_PLAYBOOK.md),
+kapitola 8. Tamtéž najdeš základy memecoinů a případové studie.
+
 Při prvním spuštění bot starou historii nekopíruje a začne až od nových obchodů.
 Bot musí běžet pořád. Na notebooku to stačí na zkoušku, na ostrý provoz je lepší
 levný VPS (cca 100–150 Kč/měsíc).
