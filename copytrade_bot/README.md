@@ -87,6 +87,48 @@ Při prvním spuštění bot starou historii nekopíruje a začne až od nových
 Bot musí běžet pořád. Na notebooku to stačí na zkoušku, na ostrý provoz je lepší
 levný VPS (cca 100–150 Kč/měsíc).
 
+## Provoz na serveru (VPS)
+
+Bot musí běžet pořád – i v noci, jinak zmešká prodeje a stop lossy. Místo zapnutého Macu
+stačí levný server, např. Hetzner Cloud CX22 (~4–6 € měsíčně, Ubuntu 24.04, lokace Německo).
+
+1. Založ server (Ubuntu 24.04) a připoj se k němu: z Macu `ssh root@IP_SERVERU`
+   (nebo přes webovou konzoli poskytovatele).
+2. Jeden příkaz nainstaluje všechno (Python, bota, službu, firewall) a spustí testy:
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/jaroslavroller2-web/jara/claude/gallant-mccarthy-wodm4w/copytrade_bot/deploy/setup_vps.sh | bash
+   ```
+
+3. Doplň nastavení (Helius RPC, Telegram). Privátní klíč nedávej – bot je v papírovém režimu:
+
+   ```bash
+   nano /opt/copytrader/copytrade_bot/.env
+   ```
+
+4. Spusť bota:
+
+   ```bash
+   systemctl start copytrader
+   ```
+
+5. Co dělá (Ctrl+C ukončí jen výpis):
+
+   ```bash
+   journalctl -u copytrader -f
+   ```
+
+Stav a skóre:
+
+```bash
+cd /opt/copytrader/copytrade_bot && sudo -u copytrader ../.venv/bin/python -m copytrader status
+```
+
+Aktualizace na novou verzi: spusť znovu příkaz z bodu 2 (nastavení a historie zůstanou).
+Bot běží pod vlastním uživatelem bez práv roota a smí zapisovat jen do `state/`. Když spadne
+nebo se server restartuje, systemd ho za 10 s spustí znovu. Každý den pošle na Telegram
+„💓 Bot běží“ – když zpráva nepřijde, něco je špatně.
+
 ## Ověření peněženek (stav 9. 12. 2026)
 
 | trader | adresa | stav |

@@ -1,0 +1,20 @@
+[Unit]
+Description=Copytrader – kopírování memecoin traderů
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=copytrader
+WorkingDirectory=/opt/copytrader/copytrade_bot
+ExecStart=/opt/copytrader/.venv/bin/python -m copytrader run
+Restart=always
+RestartSec=10
+# Bezpečnost: bot smí zapisovat jen do state/, zbytek systému vidí jen pro čtení.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/copytrader/copytrade_bot/state
+
+[Install]
+WantedBy=multi-user.target
