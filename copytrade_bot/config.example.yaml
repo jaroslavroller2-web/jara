@@ -25,12 +25,20 @@ paper_start_sol: 5.0          # simulovaný počáteční zůstatek
 
 state_dir: state
 
-# Peněženky traderů. POZOR: adresy níže NEJSOU ověřené – pocházejí z veřejných
-# seznamů na internetu. Před ostrým obchodováním je ověř (README → "Ověření peněženek").
+# Peněženky traderů (adresy z kolscan.io, ověřeno 9. 12. 2026).
+#
+# POZOR – Orangie obchoduje přes appku FOMO. Jeho kolscan adresa sama obchody
+# nepodepisuje, objevuje se jen v cizích FOMO transakcích. Bot jeho nákupy zatím
+# nevidí, proto je vypnutý (viz README → "Traderi přes FOMO").
+# Kimchi na kolscanu není. Adresa z internetu (Gs5FHw…) drží ~667 000 SOL a podepisují
+# za ni jiné peněženky – nejspíš to není jeho osobní peněženka. Vypnuto.
 traders:
-  - name: orangie
-    wallet: 96sErVjEN7LNJ6Uvj63bdRWZxNuBngj56fnT9biHLKBf
+  - name: euris
+    wallet: DfMxre4cKmvogbLrPigxmibVTTQDuzjdXojWzjCXXhzj
     enabled: true
+  - name: orangie
+    wallet: DuQabFqdC9eeBULVa7TTdZYxe8vK8ct5DZr4Xcf7docy
+    enabled: false
   - name: kimchi
     wallet: Gs5FHwYLrDBmCmiv5VhBLCvyiBmBYfcPedZDqR88GYeX
-    enabled: true
+    enabled: false

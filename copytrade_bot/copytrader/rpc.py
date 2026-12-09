@@ -65,7 +65,7 @@ class SolanaRpc:
                     signature,
                     {
                         "encoding": "jsonParsed",
-                        "maxSupportedTransactionVersion": 0,
+                        "maxSupportedTransactionVersion": 1,
                         "commitment": "confirmed",
                     },
                 ],

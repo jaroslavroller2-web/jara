@@ -73,28 +73,32 @@ Při prvním spuštění bot starou historii nekopíruje a začne až od nových
 Bot musí běžet pořád. Na notebooku to stačí na zkoušku, na ostrý provoz je lepší
 levný VPS (cca 100–150 Kč/měsíc).
 
-## Ověření peněženek ⚠️
+## Ověření peněženek (stav 9. 12. 2026)
 
-Adresy v `config.example.yaml` **nejsou ověřené**. Pocházejí z veřejných seznamů
-na internetu:
+| trader | adresa | stav |
+|---|---|---|
+| euris | `DfMxre4cKmvogbLrPigxmibVTTQDuzjdXojWzjCXXhzj` | ✅ z kolscan.io, obchoduje přímo, bot jeho obchody vidí. ~6 nákupů denně, medián 0,26 SOL, drží typicky 5 min |
+| orangie | `DuQabFqdC9eeBULVa7TTdZYxe8vK8ct5DZr4Xcf7docy` | ⚠️ z kolscan.io, ale obchoduje přes FOMO – viz níže. Vypnuto |
+| kimchi | `Gs5FHwYLrDBmCmiv5VhBLCvyiBmBYfcPedZDqR88GYeX` | ❌ na kolscan.io není. Adresa z internetu drží ~667 000 SOL a podepisují za ni jiné peněženky. Vypnuto |
 
-| trader  | adresa | zdroj |
-|---------|--------|-------|
-| orangie | `96sErVjEN7LNJ6Uvj63bdRWZxNuBngj56fnT9biHLKBf` | komunitní seznam z Kolscan žebříčku |
-| kimchi  | `Gs5FHwYLrDBmCmiv5VhBLCvyiBmBYfcPedZDqR88GYeX` | článek BTCC, sám Kimchi ji nikdy nepotvrdil |
+Dalšího tradera přidáš do `traders:` v `config.yaml`. Adresy najdeš na kolscan.io.
+Před zapnutím ověř, že bot jeho obchody vidí:
 
-Než pustíš ostré peníze:
-1. Najdi tradera na [kolscan.io](https://kolscan.io) nebo [gmgn.ai](https://gmgn.ai)
-   a porovnej adresu. Ve FOMO appce bývá adresa vidět na profilu tradera.
-2. Podívej se, jestli peněženka opravdu obchoduje memecoiny:
+```bash
+python -m copytrader inspect ADRESA
+```
 
-   ```bash
-   python -m copytrader inspect 96sErVjEN7LNJ6Uvj63bdRWZxNuBngj56fnT9biHLKBf
-   ```
-3. Velcí traderi mívají víc peněženek a hlavní občas schovávají. Sledovaná peněženka
-   nemusí být ta, přes kterou dělají největší obchody.
+### Traderi přes FOMO
 
-Dalšího tradera přidáš do `traders:` v `config.yaml` (jméno + adresa).
+Obchody v appce FOMO vypadají na blockchainu jinak než běžné obchody:
+- transakci podepisuje a platí server FOMO (`FHpcNSe6tb2n15bAdq4BkeYWGyZKFD7yLYrH92ng7wCT`);
+- tokeny drží samostatná peněženka uživatele v appce;
+- platí se v USDC, ne v SOL.
+
+Orangieho kolscan adresa se v transakcích FOMO objevuje jen jako přiložený údaj
+(nepodepisuje, nemění zůstatek), u desítek cizích obchodů za hodinu. Nejspíš jde
+o lidi, kteří ve FOMO kopírují jeho obchody. Jeho vlastní FOMO peněženku se zatím
+nepodařilo najít. Až bude známá, bot ji umí sledovat stejně jako ostatní.
 
 ## Přepnutí na skutečné peníze
 
