@@ -9,7 +9,9 @@ poll_interval_sec: 2          # jak často kontrolovat peněženky (když websoc
 use_websocket: true           # obchod tradera zachytit hned (~0.5 s) místo čekání na další kontrolu
 
 # --- Nákupy ---
-buy_amount_sol: 0.1           # kolik SOL dát do každého zkopírovaného nákupu
+position_pct: 5               # každý nákup = 5 % aktuálního účtu (1 SOL účet -> 0.05 SOL). Po ztrátách se sám zmenší. 0 = pevně buy_amount_sol
+buy_amount_sol: 0.1           # strop jednoho nákupu (i když účet vyroste). Při position_pct 0 pevná částka
+min_buy_sol: 0.03             # menší nákup nedělat – poplatky by sežraly zisk (účet pod ~0.6 SOL = bot nekupuje)
 min_trader_buy_sol: 0.5       # kopírovat jen nákupy, kde trader dal aspoň tolik SOL (filtruje "testovací" mini nákupy)
 max_copy_delay_sec: 60        # starší obchod už nekopírovat (cena mezitím mohla vyletět)
 max_price_impact_pct: 25      # nekupovat, když by náš nákup pohnul cenou víc než o tolik %
@@ -26,11 +28,12 @@ priority_fee_lamports: 100000 # pevný poplatek pro mode fixed (0.0001 SOL)
 jito_tip_lamports: 500000     # tip pro mode jito (0.0005 SOL), transakce jde i přes Jito block engine
 
 # --- Řízení rizika ---
-max_open_positions: 10        # max. počet současně držených tokenů
-max_total_sol: 1.0            # max. SOL vložených ve všech pozicích dohromady
-sol_reserve: 0.02             # tolik SOL vždy nechat v peněžence na poplatky
-max_daily_loss_sol: 0.3       # po realizované ztrátě 0.3 SOL za den do půlnoci nekupovat (prodeje dál). 0 = vypnuto
-trader_max_loss_sol: 0.3      # když kopie jednoho tradera ztratí 0.3 SOL, přestat ho kopírovat. 0 = vypnuto
+max_open_positions: 5         # max. počet současně držených tokenů
+max_total_pct: 30             # v pozicích max 30 % účtu, aspoň 70 % je vždy v SOL. 0 = vypnuto
+max_total_sol: 1.0            # a nikdy víc než 1 SOL v pozicích celkem
+sol_reserve: 0.05             # tolik SOL vždy nechat v peněžence na poplatky a prodeje
+max_daily_loss_sol: 0.1       # po realizované ztrátě 0.1 SOL (10 % z 1 SOL) za den do půlnoci nekupovat (prodeje dál). 0 = vypnuto
+trader_max_loss_sol: 0.15     # když kopie jednoho tradera ztratí 0.15 SOL, přestat ho kopírovat. 0 = vypnuto
 rebuy_cooldown_min: 240       # prodaný token 4 hodiny znovu nekupovat (ani když ho trader koupí znovu). 0 = vypnuto
 quick_dump_sec: 60            # trader prodal do 60 s po naší kopii a my prodělali = „prodej do kopírovačů“
 max_quick_dumps: 3            # 3 takové prodeje z posledních 10 kopií = tradera pozastavit. 0 = vypnuto
@@ -52,7 +55,7 @@ x_max_results: 10             # kolik příspěvků načíst při kontrole po n�
 x_lookback_min: 60            # hledat příspěvky za posledních tolik minut
 
 # --- Papírové obchodování ---
-paper_start_sol: 5.0          # simulovaný počáteční zůstatek
+paper_start_sol: 1.0          # simulovaný počáteční zůstatek – stejně jako skutečný účet, ať jsou velikosti nákupů reálné
 
 state_dir: state
 

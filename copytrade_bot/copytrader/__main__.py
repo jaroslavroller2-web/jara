@@ -61,6 +61,11 @@ def cmd_status(args) -> None:
     print(f"Režim: {cfg.mode}")
     if cfg.mode == "paper":
         print(f"Papírový zůstatek: {state.paper_sol_balance:.4f} SOL (start {cfg.paper_start_sol})")
+        if cfg.position_pct > 0:
+            equity = state.paper_sol_balance + state.invested_sol
+            size = min(equity * cfg.position_pct / 100, cfg.buy_amount_sol)
+            small = " – pod min_buy_sol, bot nekupuje" if size < cfg.min_buy_sol else ""
+            print(f"Příští nákup: {size:.4f} SOL ({cfg.position_pct:g} % z {equity:.3f} SOL){small}")
     print(f"Realizovaný zisk/ztráta: {state.realized_pnl_sol:+.4f} SOL")
     if state.pending_buys:
         print(f"Nepotvrzené nákupy: {len(state.pending_buys)} (bot je ověřuje)")

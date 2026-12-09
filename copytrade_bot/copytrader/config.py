@@ -27,7 +27,9 @@ class Config:
     use_websocket: bool = True
 
     # Velikost a filtry nákupů
-    buy_amount_sol: float = 0.1
+    position_pct: float = 5.0  # nákup = tolik % aktuálního kapitálu (volné SOL + v pozicích), 0 = pevně buy_amount_sol
+    buy_amount_sol: float = 0.1  # strop jednoho nákupu (při position_pct 0 pevná částka)
+    min_buy_sol: float = 0.03  # menší nákup nedělat – poplatky (~0.002 SOL za nákup+prodej) by sežraly zisk
     min_trader_buy_sol: float = 0.5
     max_copy_delay_sec: float = 60.0
     max_price_impact_pct: float = 25.0
@@ -45,11 +47,12 @@ class Config:
     jito_url: str = "https://mainnet.block-engine.jito.wtf/api/v1/transactions"
 
     # Řízení rizika
-    max_open_positions: int = 10
-    max_total_sol: float = 1.0
-    sol_reserve: float = 0.02
-    max_daily_loss_sol: float = 0.3  # po takové realizované ztrátě za den už nekupovat, 0 = vypnuto
-    trader_max_loss_sol: float = 0.3  # tradera, na jehož kopiích ztratíme tolik, pozastavit, 0 = vypnuto
+    max_open_positions: int = 5
+    max_total_pct: float = 30.0  # v otevřených pozicích max tolik % kapitálu, zbytek vždy v SOL, 0 = vypnuto
+    max_total_sol: float = 1.0  # a zároveň nikdy víc než tolik SOL celkem
+    sol_reserve: float = 0.05  # na poplatky a prodeje, na nákupy se nesahá
+    max_daily_loss_sol: float = 0.1  # po takové realizované ztrátě za den už nekupovat, 0 = vypnuto
+    trader_max_loss_sol: float = 0.15  # tradera, na jehož kopiích ztratíme tolik, pozastavit, 0 = vypnuto
     rebuy_cooldown_min: float = 240.0  # token, který jsme prodali, tolik minut znovu nekupovat, 0 = vypnuto
     quick_dump_sec: float = 60.0  # trader prodal do tolika s po našem nákupu a my prodělali = „prodej do kopírovačů“
     max_drawdown_pct: float = 40.0  # kapitál klesl o tolik % od startu = nekupovat (pojistka), 0 = vypnuto
@@ -71,7 +74,7 @@ class Config:
     x_lookback_min: int = 60  # za jak dlouhou dobu zpět hledat
 
     # Papírové obchodování
-    paper_start_sol: float = 5.0
+    paper_start_sol: float = 1.0  # stejně jako skutečný účet, ať papír ukáže reálné velikosti nákupů
 
     state_dir: str = "state"
     traders: list[Trader] = field(default_factory=list)
@@ -131,6 +134,12 @@ def load_config(path: str | Path = "config.yaml") -> Config:
         raise SystemExit("priority_fee_mode musí být 'dynamic', 'fixed' nebo 'jito'")
     if not 0 < cfg.take_profit_sell_pct <= 100:
         raise SystemExit("take_profit_sell_pct musí být mezi 0 a 100")
+    if not 0 <= cfg.position_pct <= 25:
+        raise SystemExit("position_pct musí být 0–25 (profíci dávají 1–5 % účtu na memecoin)")
+    if not 0 <= cfg.max_total_pct <= 100:
+        raise SystemExit("max_total_pct musí být 0–100")
+    if cfg.buy_amount_sol <= 0:
+        raise SystemExit("buy_amount_sol musí být kladné")
     if cfg.mode not in ("paper", "live"):
         raise SystemExit("mode musí být 'paper' nebo 'live'")
     if cfg.is_live and not cfg.private_key:

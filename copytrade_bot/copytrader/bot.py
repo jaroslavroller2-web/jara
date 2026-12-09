@@ -136,10 +136,11 @@ class CopyBot:
             )
         if len(self.state.positions) + len(self.state.pending_buys) >= cfg.max_open_positions:
             raise SkipTrade(f"limit {cfg.max_open_positions} otevřených pozic")
-        if self.state.invested_sol + cfg.buy_amount_sol > cfg.max_total_sol + 1e-9:
-            raise SkipTrade(f"limit celkem {cfg.max_total_sol} SOL v pozicích")
         available = self.executor.available_sol()
-        if available - cfg.buy_amount_sol < cfg.sol_reserve:
+        size = self.trade_size(available)
+        if self.state.invested_sol + size > cfg.max_total_sol + 1e-9:
+            raise SkipTrade(f"limit celkem {cfg.max_total_sol} SOL v pozicích")
+        if available - size < cfg.sol_reserve:
             raise SkipTrade("málo SOL v peněžence")
         self.check_drawdown(available)
 
@@ -147,7 +148,7 @@ class CopyBot:
         holders = self.check_holders(signal)
         liquidity = self.check_liquidity(signal)
 
-        lamports = int(cfg.buy_amount_sol * LAMPORTS_PER_SOL)
+        lamports = int(size * LAMPORTS_PER_SOL)
         try:
             fill = self.executor.buy(signal, lamports)
         except PendingTx as exc:  # odešlo, ale nevíme, jestli prošlo – rozhodne se v check_exits
@@ -475,6 +476,37 @@ class CopyBot:
     def today_pnl(self) -> float:
         return self.state.daily_pnl_sol.get(self.day(), 0.0)
 
+    def trade_size(self, available: float) -> float:
+        """Velikost nákupu jako profík: procento z aktuálního kapitálu (volné SOL + vložené),
+        se stropem buy_amount_sol. Po ztrátách se sázky samy zmenší, po ziscích rostou pomalu.
+        Hlídá i podíl celého účtu v otevřených pozicích (max_total_pct)."""
+        cfg = self.cfg
+        invested = self.state.invested_sol
+        equity = available + invested
+        if cfg.position_pct <= 0:
+            size = cfg.buy_amount_sol
+        else:
+            size = min(equity * cfg.position_pct / 100, cfg.buy_amount_sol)
+            if size < cfg.min_buy_sol:
+                raise SkipTrade(
+                    f"nákup by byl jen {size:.4f} SOL ({cfg.position_pct:g} % z {equity:.3f} SOL), "
+                    f"pod min_buy_sol {cfg.min_buy_sol:g} – poplatky by sežraly zisk, účet je na to malý"
+                )
+        if cfg.max_total_pct > 0 and invested + size > equity * cfg.max_total_pct / 100 + 1e-9:
+            raise SkipTrade(
+                f"v pozicích už je {invested:.3f} SOL, další nákup by přesáhl "
+                f"{cfg.max_total_pct:g} % účtu ({equity * cfg.max_total_pct / 100:.3f} SOL)"
+            )
+        return size
+
+    def sizing_text(self) -> str:
+        cfg = self.cfg
+        if cfg.position_pct <= 0:
+            return f"Nákup {cfg.buy_amount_sol:g} SOL na obchod."
+        total = f", v pozicích max {cfg.max_total_pct:g} % účtu" if cfg.max_total_pct > 0 else ""
+        return (f"Nákup {cfg.position_pct:g} % účtu na obchod (max {cfg.buy_amount_sol:g} SOL, "
+                f"min {cfg.min_buy_sol:g} SOL){total}.")
+
     def check_drawdown(self, available: float) -> None:
         """Pojistka celého účtu: když kapitál (volné SOL + vložené v pozicích) klesne o víc
         než max_drawdown_pct od startu, bot přestane kupovat. Prodeje běží dál."""
@@ -578,8 +610,7 @@ class CopyBot:
         cfg = self.cfg
         names = ", ".join(t.name for t in self.traders)
         self.notifier.send(
-            f"🤖 Copytrader běží ({cfg.mode.upper()}) – sleduji: {names}. "
-            f"Nákup {cfg.buy_amount_sol} SOL na obchod."
+            f"🤖 Copytrader běží ({cfg.mode.upper()}) – sleduji: {names}. {self.sizing_text()}"
         )
         wake = threading.Event()
         watcher = None

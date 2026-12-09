@@ -79,6 +79,14 @@ def make_bot(tmp_path, jup=None, dex=None, **cfg_overrides):
     cfg_overrides.setdefault("max_quick_dumps", 0)
     cfg_overrides.setdefault("paper_tx_cost_sol", 0)  # přesné P/L ve starších testech
     cfg_overrides.setdefault("max_drawdown_pct", 0)
+    # starší testy počítají s pevnými 0.1 SOL na nákup a 5 SOL na papíře; procenta mají test_sizing.py
+    cfg_overrides.setdefault("position_pct", 0)
+    cfg_overrides.setdefault("max_total_pct", 0)
+    cfg_overrides.setdefault("paper_start_sol", 5.0)
+    cfg_overrides.setdefault("max_open_positions", 10)
+    cfg_overrides.setdefault("sol_reserve", 0.02)
+    cfg_overrides.setdefault("max_daily_loss_sol", 0.3)
+    cfg_overrides.setdefault("trader_max_loss_sol", 0.3)
     cfg = Config(
         traders=[Trader("orangie", WALLET)],
         state_dir=str(tmp_path),

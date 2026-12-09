@@ -247,11 +247,46 @@ Až budeš mít aspoň pár týdnů papírových výsledků a budou kladné:
    Nikdy ho nikomu neposílej a nedávej do gitu (`.env` je v `.gitignore`).
 3. V `config.yaml` nastav `mode: live`.
 
+## Velikost pozic: kolik dát do jednoho obchodu
+
+Nejdůležitější nastavení celého bota. Ne „který token“, ale „kolik“ rozhoduje, jestli účet přežije.
+
+**Pravidlo:** u memecoinu počítej s tím, že každá pozice může jít na nulu (rug, dump). Velikost
+pozice je proto zároveň maximální ztráta z ní. Proto bot dává do jednoho obchodu jen **5 % účtu**:
+
+| účet | jeden nákup (5 %) | normální ztráta (stop loss 60 %) | nejhorší případ (rug) |
+|---|---|---|---|
+| 1 SOL | 0.05 SOL | 0.03 SOL = 3 % účtu | 0.05 SOL = 5 % účtu |
+| 0.8 SOL (po ztrátách) | 0.04 SOL | 0.024 SOL | 0.04 SOL |
+| 3 SOL | 0.1 SOL (strop `buy_amount_sol`) | 0.06 SOL = 2 % | 0.1 SOL = 3,3 % |
+
+Pojistky nad tím:
+- **max 30 % účtu v pozicích** (`max_total_pct`), aspoň 70 % je vždy v SOL. Ani 5 rugů najednou účet nezničí.
+- **max 5 pozic** (`max_open_positions`).
+- **denní limit** 0.1 SOL ztráty (`max_daily_loss_sol`) – pak do půlnoci nekupuje.
+- **pojistka účtu** 40 % propadu (`max_drawdown_pct`) – pak nekupuje vůbec, dokud to nevyhodnotíš.
+- Pod ~0.6 SOL by nákup byl menší než `min_buy_sol` (0.03) a poplatky by ho sežraly – bot přestane
+  kupovat a řekne proč. Malý účet se dorovnává vkladem, ne většími sázkami.
+
+Proč procenta a ne pevná částka: po sérii ztrát se sázky samy zmenší (5 % ze 0.8 je méně než
+5 % z 1), takže propad zpomaluje. Pevná částka by naopak se zmenšujícím se účtem riskovala
+čím dál větší kus. Tohle dělají všichni, kdo v tradingu přežívají roky.
+
+Proč ne víc, i když top tradeři „dávají velké“: trader s 500 SOL, který dá 5 SOL, riskuje 1 %
+účtu. Když ty dáš 0.5 SOL z 1 SOL, riskuješ 50 %. Kopíruj jeho rozhodnutí, ne jeho částky.
+Kolik dává konkrétní trader v % svého účtu, ukáže `python -m copytrader risk JMÉNO`.
+
+Hodnota účtu se počítá z toho, co jsi do pozic vložil (ne z jejich aktuální ceny). Když jsou
+otevřené pozice v minusu, nákup je tedy trochu větší, než by byl podle tržní ceny – proto stop loss
+a strop 30 %.
+
 ## Nastavení (config.yaml)
 
 | položka | význam |
 |---|---|
-| `buy_amount_sol` | kolik SOL dát do každého zkopírovaného nákupu |
+| `position_pct` | velikost nákupu jako % aktuálního účtu (volné SOL + vložené v pozicích), výchozí 5. Viz [Velikost pozic](#velikost-pozic-kolik-dát-do-jednoho-obchodu). 0 = pevně `buy_amount_sol` |
+| `buy_amount_sol` | strop jednoho nákupu (výchozí 0.1 SOL); při `position_pct: 0` pevná částka |
+| `min_buy_sol` | menší nákup bot neudělá (výchozí 0.03 SOL): poplatky za nákup a prodej (~0.002 SOL) by z něj sežraly přes 5 % |
 | `min_trader_buy_sol` | kopírovat jen nákupy, kde trader dal aspoň tolik (odfiltruje jeho "testovací" mini nákupy) |
 | `max_copy_delay_sec` | starší obchod už nekopírovat, cena mezitím mohla vyletět |
 | `max_price_impact_pct` | nekupovat, když by náš nákup moc pohnul cenou (mrtvá likvidita) |
@@ -262,8 +297,8 @@ Až budeš mít aspoň pár týdnů papírových výsledků a budou kladné:
 | `rug_checks` | přeskočit token, kde tvůrce může dotisknout tokeny (mint authority), zmrazit je (freeze authority), nebo má Token-2022 past: daň z převodu, trvalý delegát (může tokeny vzít), transfer hook, nepřevoditelnost, pozastavení. Pump.fun tokeny projdou, authority odebírá. Koncentraci držitelů zatím nekontroluje (veřejné RPC to nedá, s Helius jde přidat) |
 | `max_roundtrip_loss_pct` | test prodejnosti: před nákupem se Jupiter zeptá, za kolik by šlo koupené hned prodat. Když prodat nejde (honeypot) nebo by se ztratilo víc než tolik % (daň, mizerná likvidita), nekupuje. Výchozí 20 |
 | `slippage_bps` | povolený skluz, 1500 = 15 % |
-| `max_open_positions`, `max_total_sol` | strop na počet pozic a na celkem vložené SOL |
-| `sol_reserve` | kolik SOL nechat vždy na poplatky |
+| `max_open_positions`, `max_total_pct`, `max_total_sol` | strop na počet pozic (výchozí 5), na podíl účtu v pozicích (výchozí 30 %) a na celkem vložené SOL |
+| `sol_reserve` | kolik SOL nechat vždy na poplatky a prodeje (výchozí 0.05) |
 | `take_profit_x`, `take_profit_sell_pct` | profi „vybrat vklad“: při 2x prodat 50 % pozice, zbytek jede zdarma. Pak dál kopíruje prodeje tradera |
 | `stop_loss_pct` | pojistka: při ztrátě tolika % (výchozí 60) prodat vše. Hlavně pro případ, že trader prodá jinde nebo tokeny přesune a bot to neuvidí |
 | `max_hold_hours` | pozici starší než tolik hodin (výchozí 72) prodat |
@@ -292,6 +327,7 @@ Až budeš mít aspoň pár týdnů papírových výsledků a budou kladné:
 | likvidita poolu (DEX Screener) | ano, `min_liquidity_usd` |
 | koncentrace držitelů (GMGN, Bubblemaps) | ano, `max_top10_holders_pct` (s Helius) |
 | vybrat vklad při 2x, stop loss, max. doba držení | ano, `take_profit_x`, `stop_loss_pct`, `max_hold_hours` |
+| velikost pozice jako % účtu, strop expozice | ano, `position_pct`, `max_total_pct` |
 | denní limit ztráty, skóre traderů | ano, `max_daily_loss_sol`, `trader_max_loss_sol`, `status` |
 | pojistka celého účtu, heartbeat, vrácení nájmu token účtů | ano, `max_drawdown_pct`, `heartbeat_hours`, `close_token_accounts` |
 | nekupovat znovu po prodeji, odhalit tradera, který prodává do kopírovačů | ano, `rebuy_cooldown_min`, `max_quick_dumps` |
@@ -310,7 +346,8 @@ Doporučená pravidla odtud:
 - **Papír aspoň 8 týdnů a 150 uzavřených obchodů**, max. 2 tradeři, žádný, kdo drží méně než hodinu.
 - **Naživo jen když** papír vydělává po všech poplatcích aspoň +15 % na obchod v průměru, a to
   i bez jednoho nejlepšího obchodu; průměrný vstup max. 5 % nad traderem.
-- **První ostrý test**: 0,05 SOL na obchod, max. 0,3 SOL v pozicích, 50 obchodů.
+- **První ostrý test**: 0,05 SOL na obchod, max. 0,3 SOL v pozicích, 50 obchodů – to je přesně
+  výchozí nastavení pro účet 1 SOL (`position_pct: 5`, `max_total_pct: 30`).
 - **Okamžitě skonči**, když peněženka klesne na 0,6 SOL, 2 týdny po sobě ztráta, nebo se naživo
   děje něco nevysvětlitelného (chybějící prodej, dvojitý nákup).
 - **Nikdy nedoplňuj** peníze ani nezvyšuj sázku v prvních 3 měsících.
