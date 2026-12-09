@@ -15,7 +15,8 @@ STABLE_MINTS = {USDC_MINT, USDT_MINT}
 LAMPORTS_PER_SOL = 1_000_000_000
 
 # Změny SOL menší než tohle (poplatky, rent token účtu) nepovažujeme za obchod.
-MIN_SOL_CHANGE_LAMPORTS = 1_000_000  # 0.001 SOL
+MIN_SOL_CHANGE_LAMPORTS = 1_000_000
+RENT_LIKE_LAMPORTS = 10_000_000  # 0.01 SOL  # 0.001 SOL
 
 
 @dataclass
@@ -105,7 +106,12 @@ def parse_swap(tx: dict, wallet: str, signature: str | None = None) -> SwapSigna
         return None  # žádný token, nebo token↔token swap – nekopírujeme
     mint, (delta, pre_amt, decimals) = next(iter(token_deltas.items()))
 
-    # Čím se platilo: SOL, nebo stablecoin?
+    # Čím se platilo: SOL, nebo stablecoin? Když se pohne stablecoin proti
+    # tokenu a SOL jen trochu (vrácený rent za zavřený token účet ~0.002 SOL),
+    # platilo se stablecoinem.
+    stable_pays = len(stable_deltas) == 1 and next(iter(stable_deltas.values()))[0] * delta < 0
+    if stable_pays and abs(sol_delta) < RENT_LIKE_LAMPORTS:
+        sol_delta = 0
     if abs(sol_delta) >= MIN_SOL_CHANGE_LAMPORTS:
         quote, quote_delta = "SOL", sol_delta / LAMPORTS_PER_SOL
     elif len(stable_deltas) == 1:

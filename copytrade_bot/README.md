@@ -41,9 +41,11 @@ cp config.example.yaml config.yaml && cp .env.example .env
 V `config.yaml` nastavíš tradery a limity, do `.env` patří klíče.
 
 Doporučené nastavení:
-1. **Helius RPC – nutné** (zdarma, https://www.helius.dev). Test 9. 12. 2026: veřejné RPC
-   po pár stovkách dotazů přestalo odpovídat na víc než 5 transakcí najednou. Veřejné Solana RPC je pomalé
-   a rychle tě zablokuje. URL s klíčem dej do `.env` jako `RPC_URL`.
+1. **RPC.** Výchozí je zdarma `solana-rpc.publicnode.com`: odpovídá rychle, ale drží jen
+   ~1,5 dne historie (botovi to stačí, `stats` pak vidí jen poslední den a půl).
+   Oficiální `api.mainnet-beta.solana.com` na historii peněženek padá na timeout (test 9. 12. 2026).
+   Nejrychlejší a s plnou historií je Helius (zdarma, https://www.helius.dev) – URL s klíčem dej
+   do `.env` jako `RPC_URL`.
 2. **Telegram oznámení.** U @BotFather založ bota a token dej do `TELEGRAM_BOT_TOKEN`.
    Napiš botovi zprávu a svoje chat id zjisti u @userinfobot (`TELEGRAM_CHAT_ID`).
 
@@ -107,6 +109,25 @@ Skutečnou obchodní peněženku tradera z FOMO najdeš na [fomowalletfinder.com
 zadej jeho FOMO přezdívku (např. `orangie`, `kimchi1x`). Hledání chrání ověření „nejsem
 robot“, takže to musí udělat člověk v prohlížeči (2 nová hledání denně zdarma).
 Nalezenou adresu ověř příkazem `inspect` a přidej do `config.yaml`.
+
+### Jak Orangie vstupuje a vystupuje (on-chain, 8.–9. 12. 2026)
+
+Okno ~29 hodin (víc historie veřejné RPC nedrží), 34 transakcí:
+
+| token | vstup | výstup | výsledek |
+|---|---|---|---|
+| `51zsXE…` | 1× 500 USDC (09.12. 02:13) | 1× 100 % za 554,73 USDC po 13,7 h | +11 % |
+| `B8bkqf…pump` | před oknem | 1× 100 % za 28 USDC | ? |
+| `3NZ9JM…` | žádný nákup: dostával ho jako odměnu holderům (pump.fun `DistributeFeeToHolders`, 28×) | 1× 100 % za 16 283 USDC | odměna, ne obchod |
+
+Co z toho plyne:
+- Žádné postupné vybírání zisku (TP žebřík) ani přikupování: jeden nákup, jeden prodej celé pozice.
+- Stop-loss na chainu nejde poznat. Kdyby FOMO spustil SL/TP příkaz, vypadá to jako obyčejný prodej.
+  Oba prodeje přišly 2 minuty po sobě a hned potom odešlo 6000 USDC z peněženky – spíš ruční
+  „vybrání“ než automatický příkaz.
+- Obchoduje málo (1 nový memecoin za den a půl), drží hodiny, ne minuty. Filtr na frekvenci
+  u něj není potřeba; kopírovat poměrný prodej sedí na jeho styl.
+- Vzorek je malý. S Helius RPC (plná historie) spusť `python -m copytrader stats` za 30 dní.
 
 ## Přepnutí na skutečné peníze
 

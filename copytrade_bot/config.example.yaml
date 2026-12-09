@@ -3,7 +3,7 @@
 # paper = jen simulace (žádné skutečné peníze), live = skutečné obchody
 mode: paper
 
-rpc_url: https://api.mainnet-beta.solana.com   # veřejné RPC je pomalé a omezené – lepší Helius (.env RPC_URL)
+rpc_url: https://solana-rpc.publicnode.com   # zdarma, drží jen ~1,5 dne historie; nejrychlejší je Helius (.env RPC_URL)
 jupiter_url: https://lite-api.jup.ag/swap/v1
 poll_interval_sec: 2          # jak často kontrolovat peněženky
 

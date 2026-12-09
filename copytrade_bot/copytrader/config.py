@@ -18,7 +18,7 @@ class Trader:
 @dataclass
 class Config:
     mode: str = "paper"  # "paper" = jen simulace, "live" = skutečné peníze
-    rpc_url: str = "https://api.mainnet-beta.solana.com"
+    rpc_url: str = "https://solana-rpc.publicnode.com"
     jupiter_url: str = "https://lite-api.jup.ag/swap/v1"
     poll_interval_sec: float = 2.0
 

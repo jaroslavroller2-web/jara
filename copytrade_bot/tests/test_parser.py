@@ -84,3 +84,17 @@ def test_token_to_token_swap_ignored():
         post_tokens=[tb(2, MINT, WALLET, 0), tb(3, other_mint, WALLET, 5000)],
     )
     assert parse_swap(tx, WALLET) is None
+
+
+def test_usdc_sell_with_rent_refund_uses_usdc():
+    # FOMO prodej za USDC zavře token účet a vrátí ~0.00134 SOL rentu – cena je USDC.
+    tx = make_tx(
+        10 * SOL,
+        10 * SOL + 1_346_200,
+        pre_tokens=[tb(2, MINT, WALLET, 9_684), tb(5, USDC, WALLET, 0)],
+        post_tokens=[tb(5, USDC, WALLET, 554_728_000)],
+        fee=0,
+    )
+    s = parse_swap(tx, WALLET)
+    assert s.side == "sell" and s.quote == "USDC"
+    assert abs(s.quote_amount - 554.728) < 1e-6 and s.sell_fraction == 1.0
