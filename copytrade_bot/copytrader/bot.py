@@ -1,6 +1,7 @@
 """Hlavní logika: sleduje peněženky traderů a kopíruje jejich nákupy a prodeje."""
 from __future__ import annotations
 
+import json
 import logging
 import signal as signals
 import threading
@@ -307,6 +308,10 @@ class CopyBot:
             log.debug("%s prodal %s, ale tuto pozici nekopírujeme", trader.name, short(signal.mint))
             return
 
+        if signal.signature and (signal.signature == pos.pending_trader_sig
+                                 or signal.signature in pos.trader_sell_sigs):
+            log.info("Prodej tradera %s už je zpracovaný (po restartu) – nekopíruji podruhé", signal.signature[:12])
+            return
         pct = signal.sell_fraction * 100
         self.notifier.send(f"🔴 {trader.name} PRODAL {pct:.0f} % pozice {short(signal.mint)}")
         full_exit = signal.sell_fraction >= 0.99
@@ -316,7 +321,8 @@ class CopyBot:
             pos.trader_sold_at = signal.block_time or self.now()
         if full_exit:  # kdyby náš prodej selhal, check_exits ho zkusí znovu
             pos.exit_requested = True
-        pnl = self.sell_position(pos, amount, full_exit, signal, f"{pct:.0f}% pozice tradera")
+        pnl = self.sell_position(pos, amount, full_exit, signal, f"{pct:.0f}% pozice tradera",
+                                 fraction=None if full_exit else signal.sell_fraction)
         if pnl is None and pos.dump_check_pending:  # nebylo co prodat – vyhodnotit hned
             pos.dump_check_pending = False
             self.check_quick_dump(trader.name, pos, pos.trader_sold_at or self.now(), None)
@@ -343,8 +349,8 @@ class CopyBot:
                 f"Znovu zapnout: python -m copytrader unpause {trader_name}"
             )
 
-    def sell_position(self, pos: Position, amount: int, full_exit: bool,
-                      signal: SwapSignal | None, note: str, tp: bool = False) -> float | None:
+    def sell_position(self, pos: Position, amount: int, full_exit: bool, signal: SwapSignal | None,
+                      note: str, tp: bool = False, fraction: float | None = None) -> float | None:
         """Prodá `amount` tokenů z pozice a zaúčtuje zisk/ztrátu (kopie i vlastní výstupy).
 
         Vrací zisk/ztrátu tohoto prodeje v SOL (None, když se nic neprodávalo)."""
@@ -352,23 +358,28 @@ class CopyBot:
             self.resolve_pending_sell(pos)
             if pos.mint not in self.state.positions:
                 return None
-            amount = pos.token_raw if full_exit else min(amount, pos.token_raw)
+            # Podíl tradera počítat ze zbytku po předchozím prodeji, ne ze staré velikosti pozice.
+            amount = (pos.token_raw if full_exit else
+                      int(pos.token_raw * fraction) if fraction is not None else min(amount, pos.token_raw))
         if amount <= 0:
             return None
-        self._signing = ("sell", (pos, full_exit, note, tp))
+        trader_sig = signal.signature if signal else ""
+        self._signing = ("sell", (pos, full_exit, note, tp, trader_sig))
         try:
             fill = self.executor.sell(pos, amount, signal)
         except PendingTx as exc:
             pos.pending_sig, pos.pending_at = exc.sig, exc.at
             pos.pending_before, pos.pending_amount, pos.pending_out_sol = exc.before, exc.amount, exc.out_sol
             pos.pending_full, pos.pending_note, pos.pending_tp = full_exit, note, tp
+            pos.pending_trader_sig = trader_sig
             raise
         except SkipTrade:  # neodešlo, nebo na chainu selhalo – nic nečeká
-            pos.pending_sig = None
+            pos.pending_sig, pos.pending_trader_sig = None, ""
             raise
         finally:
             self._signing = None
-        pos.pending_sig = None
+        pos.pending_sig, pos.pending_trader_sig = None, ""
+        pos.remember_trader_sell(trader_sig)
         if tp:
             pos.take_profit_done = True
         return self._book_sell(pos, fill, full_exit, signal.signature if signal else "", note)
@@ -378,7 +389,8 @@ class CopyBot:
         Vrací True = zaúčtováno, False = neprošel (selhal nebo vypršel)."""
         fill = self.executor.resolve_pending_sell(pos)  # může vyhodit PendingTx
         sig, full, note, tp = pos.pending_sig, pos.pending_full, pos.pending_note, pos.pending_tp
-        pos.pending_sig = None
+        trader_sig, pos.pending_sig, pos.pending_trader_sig = pos.pending_trader_sig, None, ""
+        pos.remember_trader_sell(trader_sig)  # i neprošlý – prodej tradera už nekopírovat podruhé
         if fill is None or (fill.token_raw <= 0 and not fill.wallet_empty):
             log.info("Nepotvrzený prodej %s neprošel", (sig or "")[:12])
             return False
@@ -506,8 +518,7 @@ class CopyBot:
         value = self.executor.position_value_sol(pos)  # Unsellable = Jupiter token neprodá
         if value is None:
             return
-        # Cena se dá zjistit = token je prodejný: starší chyby už nezvyšují prodlevu další chyby.
-        pos.unsellable_since, pos.exit_failures, pos.next_exit_try = None, 0, 0.0
+        pos.unsellable_since = None  # cena se dá zjistit = token je prodejný
         multiple = value / pos.cost_sol
         if cfg.stop_loss_pct > 0 and multiple <= 1 - cfg.stop_loss_pct / 100:
             self.sell_position(pos, pos.token_raw, True, None, f"🛑 Stop loss {(multiple - 1) * 100:+.0f} %")
@@ -516,6 +527,8 @@ class CopyBot:
             full = share >= 0.999
             self.sell_position(pos, pos.token_raw if full else int(pos.token_raw * share), full, None,
                                f"🎯 Take profit {multiple:.1f}x, prodáno {cfg.take_profit_sell_pct:g} %", tp=True)
+        else:  # zdravá pozice, nic se neprodává: starší chyby už nezvyšují prodlevu příští chyby
+            pos.exit_failures, pos.next_exit_try = 0, 0.0
 
     def write_off(self, pos: Position) -> None:
         """Token Jupiter dlouho neprodá (rug, vytažená likvidita) – odepsat jako ztrátu, ať
@@ -587,8 +600,9 @@ class CopyBot:
                                                 out_raw=info.get("out_raw", 0), at=info.get("at", time.time()))
             self._signed_buy = sig
         else:
-            pos, full, note, tp = ctx[1]
+            pos, full, note, tp, trader_sig = ctx[1]
             pos.pending_sig, pos.pending_at = sig, info.get("at", time.time())
+            pos.pending_trader_sig = trader_sig
             pos.pending_before, pos.pending_amount = info.get("before", 0), info.get("amount", 0)
             pos.pending_out_sol = info.get("out_sol", 0.0)
             pos.pending_full, pos.pending_note, pos.pending_tp = full, note, tp
@@ -751,23 +765,40 @@ class CopyBot:
     def apply_requests(self) -> None:
         """Příkazy z příkazové řádky (unpause, reset-equity) se zapíšou jako soubor do
         state/requests a provede je běžící bot – kdyby stav měnil přímo příkaz, bot by ho
-        při dalším uložení přepsal zpět."""
+        při dalším uložení přepsal zpět. Každý požadavek má id a provede se jen jednou,
+        i když soubor nejde smazat."""
         folder = Path(self.cfg.state_dir) / "requests"
-        if not folder.is_dir():
+        try:
+            paths = sorted(folder.glob("*.json")) if folder.is_dir() else []
+        except OSError as exc:
+            log.warning("Složku s požadavky nejde přečíst: %s", exc)
             return
-        for path in sorted(folder.iterdir()):
-            name = path.name
-            if name == "reset-equity":
-                self.state.start_equity, self.state.drawdown_notified = None, False
-                self.notifier.send("🔁 Pojistka kapitálu resetována – počítá se znovu od dalšího nákupu.")
-            elif name.startswith("unpause-"):
-                trader = name[len("unpause-"):]
-                if self.state.unpause(trader):
-                    self.notifier.send(f"▶️ {trader} znovu kopíruji, limity se počítají od teď.")
-            else:
-                log.warning("Neznámý požadavek %s – mažu", name)
+        changed = False
+        for path in paths:
+            try:
+                req = json.loads(path.read_text())
+                rid, action = str(req["id"]), req["action"]
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                log.warning("Požadavek %s nejde přečíst: %s", path.name, exc)
+                continue
+            new = rid not in self.state.applied_requests
+            if new:
+                changed = True
+                self.state.applied_requests = (self.state.applied_requests + [rid])[-50:]
+                if action == "reset-equity":
+                    self.state.start_equity, self.state.drawdown_notified = None, False
+                    self.notifier.send("🔁 Pojistka kapitálu resetována – počítá se znovu od dalšího nákupu.")
+                elif action == "unpause":
+                    trader = str(req.get("trader", ""))
+                    if self.state.unpause(trader):
+                        self.notifier.send(f"▶️ {trader} znovu kopíruji, limity se počítají od teď.")
+                else:
+                    log.warning("Neznámý požadavek %s", action)
             try:
                 path.unlink()
             except OSError as exc:
-                log.warning("Požadavek %s nejde smazat: %s", name, exc)
-        self.state.save()
+                if new:
+                    self.notifier.send(f"⚠️ Požadavek {path.name} jsem provedl, ale nejde smazat ({exc}). "
+                                       "Příkazy spouštěj jako uživatel bota (sudo -u copytrader …).")
+        if changed:
+            self.state.save()

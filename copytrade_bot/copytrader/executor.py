@@ -49,7 +49,11 @@ PENDING_EXPIRY_SEC = 180  # po tolika s je blockhash transakce určitě prošlý
 
 
 def _sell_error(exc: JupiterError) -> SkipTrade:
-    return SkipTrade(str(exc)) if exc.transient else Unsellable(f"Jupiter token neprodá: {exc}")
+    if exc.route:
+        return Unsellable(f"Jupiter token neprodá: {exc}")
+    if not exc.transient:
+        return SkipTrade(f"Jupiter odmítá dotaz (API klíč / adresa v nastavení?): {exc}")
+    return SkipTrade(str(exc))
 
 
 @dataclass
@@ -114,6 +118,8 @@ class BaseExecutor:
             if exc.transient:  # výpadek/limit Jupiteru neznamená honeypot
                 log.warning("Test prodejnosti nešel (Jupiter: %s), pokračuji", exc)
                 return
+            if not exc.route:
+                raise _sell_error(exc) from exc
             raise SkipTrade(f"token nejde prodat zpět (možný honeypot): {exc}") from exc
         loss = (1 - int(back["outAmount"]) / lamports) * 100
         # Nabídka prodeje nepočítá s naším nákupem, takže skluz se v ní projeví 2x (tam i zpět).
@@ -176,8 +182,10 @@ class PaperExecutor(BaseExecutor):
             quote, premium = self._buy_quote(signal, lamports)
             fill = Fill(int(quote["outAmount"]), sol, "jupiter", premium_pct=premium)
         except JupiterError as exc:
-            if not exc.transient:  # Jupiter token nekoupí (žádná cesta) – ani naživo by to nešlo
+            if exc.route:  # Jupiter token nekoupí (žádná cesta) – ani naživo by to nešlo
                 raise SkipTrade(f"Jupiter token nekoupí: {exc}") from exc
+            if not exc.transient:  # klíč/adresa: simulace cenou tradera by byla růžovější než realita
+                raise _sell_error(exc) from exc
             price = signal.price_sol()
             if not price:
                 raise SkipTrade(f"není cena (Jupiter: {exc})") from exc

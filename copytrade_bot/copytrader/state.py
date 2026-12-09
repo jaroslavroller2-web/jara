@@ -36,6 +36,12 @@ class Position:
     unsellable_since: float | None = None  # od kdy Jupiter token neprodá
     trader_sold_at: float | None = None  # kdy trader z pozice poprvé prodal
     dump_check_pending: bool = False  # „rychlý prodej“ se vyhodnotí, až se náš prodej zaúčtuje
+    pending_trader_sig: str = ""  # prodej tradera, kvůli kterému běží nepotvrzený prodej
+    trader_sell_sigs: list[str] = field(default_factory=list)  # už zpracované prodeje tradera (po restartu ne znovu)
+
+    def remember_trader_sell(self, sig: str) -> None:
+        if sig and sig not in self.trader_sell_sigs:
+            self.trader_sell_sigs = (self.trader_sell_sigs + [sig])[-10:]
 
     @property
     def token_amount(self) -> float:
@@ -57,6 +63,7 @@ class State:
     pending_buys: dict[str, dict] = field(default_factory=dict)  # podpis -> nepotvrzený nákup (live)
     start_equity: float | None = None  # kapitál při prvním nákupu (pro max_drawdown_pct)
     drawdown_notified: bool = False
+    applied_requests: list[str] = field(default_factory=list)  # id provedených požadavků z příkazové řádky
 
     @classmethod
     def load(cls, state_dir: str | Path, paper_start_sol: float) -> "State":
@@ -78,6 +85,7 @@ class State:
             pending_buys=raw.get("pending_buys", {}),
             start_equity=raw.get("start_equity"),
             drawdown_notified=raw.get("drawdown_notified", False),
+            applied_requests=raw.get("applied_requests", []),
         )
 
     def save(self) -> None:
@@ -98,6 +106,7 @@ class State:
                     "pending_buys": self.pending_buys,
                     "start_equity": self.start_equity,
                     "drawdown_notified": self.drawdown_notified,
+                    "applied_requests": self.applied_requests,
                 },
                 indent=2,
             )

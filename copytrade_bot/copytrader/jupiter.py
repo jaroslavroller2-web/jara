@@ -9,11 +9,14 @@ from .parser import USDC_MINT, WSOL_MINT
 
 
 class JupiterError(Exception):
-    """transient=True: výpadek/limit (zkusit později), False: Jupiter odmítl (např. žádná cesta)."""
+    """transient=True: výpadek/limit (zkusit později). Jinak Jupiter odmítl:
+    route=True – token nejde vyměnit (žádná cesta, neobchodovatelný = typicky rug),
+    route=False – problém s přístupem/nastavením (API klíč 401/403, špatná adresa), ne s tokenem."""
 
-    def __init__(self, message: str, transient: bool = True):
+    def __init__(self, message: str, transient: bool = True, route: bool | None = None):
         super().__init__(message)
         self.transient = transient
+        self.route = (not transient) if route is None else route
 
 
 class Jupiter:
@@ -42,8 +45,9 @@ class Jupiter:
         if resp.status_code != 200 or "outAmount" not in data:
             # Jen odpověď „pro tenhle token cesta není“ znamená neprodejný token (rug). Cokoli
             # jiného (401/403 klíč, 404, výpadek, limit) je problém Jupiteru, ne tokenu.
-            raise JupiterError(f"quote selhal: HTTP {resp.status_code} {data}",
-                               transient=not is_route_error(resp.status_code, data))
+            route = is_route_error(resp.status_code, data)
+            transient = not route and (resp.status_code == 429 or resp.status_code >= 500)
+            raise JupiterError(f"quote selhal: HTTP {resp.status_code} {data}", transient=transient, route=route)
         return data
 
     def quote_buy(self, mint: str, lamports: int, slippage_bps: int) -> dict:

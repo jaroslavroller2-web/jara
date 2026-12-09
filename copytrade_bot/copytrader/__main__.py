@@ -68,7 +68,7 @@ def cmd_status(args) -> None:
         except SkipTrade as exc:
             print(f"Příští nákup: žádný – {exc}")
     print(f"Realizovaný zisk/ztráta: {state.realized_pnl_sol:+.4f} SOL")
-    requests = sorted(p.name for p in (Path(cfg.state_dir) / "requests").glob("*"))
+    requests = sorted(p.name.rsplit("-", 1)[0] for p in (Path(cfg.state_dir) / "requests").glob("*.json"))
     if requests:
         print(f"Čeká na provedení botem: {', '.join(requests)}")
     if state.pending_buys:
@@ -117,13 +117,23 @@ def print_scorecard(cfg, state) -> None:
         print(f"{name:<12}{s_copied:>7}{s_skipped:>9}{s_closed:>8}{win:>8}{pnl:>+10.4f}{dumps:>8}  {status}")
 
 
-def write_request(cfg, name: str) -> Path:
+def write_request(cfg, action: str, **data) -> Path:
     """Požadavek pro běžícího bota (provede ho do pár sekund, nebo hned po startu).
     Stav nezapisujeme přímo: běžící bot by ho při dalším uložení přepsal zpět."""
-    folder = Path(cfg.state_dir) / "requests"
+    import os
+    import uuid
+
+    state_dir = Path(cfg.state_dir)
+    if hasattr(os, "geteuid") and os.geteuid() == 0 and state_dir.exists() and state_dir.stat().st_uid != 0:
+        raise SystemExit("Spouštíš jako root, ale bot běží pod jiným uživatelem – soubor by nešel smazat. "
+                         "Použij: sudo -u copytrader ../.venv/bin/python -m copytrader …")
+    folder = state_dir / "requests"
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / name
-    path.write_text(datetime.now().isoformat())
+    rid = uuid.uuid4().hex
+    tmp = folder / f".{rid}.tmp"
+    tmp.write_text(json.dumps({"id": rid, "action": action, "at": datetime.now().isoformat(), **data}))
+    path = folder / f"{action}-{rid}.json"
+    tmp.replace(path)  # bot nikdy neuvidí napůl zapsaný soubor
     return path
 
 
@@ -133,7 +143,7 @@ def cmd_unpause(args) -> None:
     if args.trader not in state.paused_traders:
         print(f"{args.trader} není pozastavený. Pozastavení: {', '.join(state.paused_traders) or 'nikdo'}")
         return
-    write_request(cfg, f"unpause-{args.trader}")
+    write_request(cfg, "unpause", trader=args.trader)
     print(f"{args.trader}: znovu kopírovat – bot to provede do pár sekund (když neběží, hned po spuštění). "
           "Limit ztráty a rychlé prodeje se počítají od té chvíle. Přijde oznámení.")
 

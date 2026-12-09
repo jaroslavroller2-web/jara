@@ -219,7 +219,7 @@ def test_route_errors(code, body, route, monkeypatch):
     monkeypatch.setattr(jup.session, "get", lambda *a, **k: Resp())
     with pytest.raises(JupiterError) as e:
         jup.quote_sell(MINT, 1, 100)
-    assert e.value.transient is (not route)
+    assert e.value.route is route and e.value.transient is False  # klíč/adresa není výpadek
 
 
 def test_unsellable_position_rechecked_before_write_off(tmp_path):
@@ -318,10 +318,15 @@ def test_drawdown_alert_fires_before_small_account_skip(tmp_path):
     assert state.drawdown_notified and any("Pojistka" in m for m in notes.messages)
 
 
-def test_config_rejects_cap_below_min_buy(tmp_path, monkeypatch):
+def test_config_cap_below_min_buy(tmp_path, monkeypatch):
     monkeypatch.delenv("RPC_URL", raising=False)
     path = tmp_path / "config.yaml"
+    # starší config bez position_pct: dál pevná částka (bot musí naběhnout a hlídat pozice)
     path.write_text("buy_amount_sol: 0.02\ntraders:\n  - name: a\n    wallet: W\n")
+    cfg = load_config(path)
+    assert cfg.position_pct == 0 and cfg.buy_amount_sol == 0.02
+    # nově zapsaný nesmysl odmítnout
+    path.write_text("position_pct: 5\nbuy_amount_sol: 0.02\ntraders:\n  - name: a\n    wallet: W\n")
     with pytest.raises(SystemExit, match="min_buy_sol"):
         load_config(path)
 
@@ -339,3 +344,119 @@ def test_status_next_buy_uses_bot_rules(tmp_path, capsys, monkeypatch):
     main(["--config", str(cfg), "status"])
     out = capsys.readouterr().out
     assert "Příští nákup: žádný" in out and "30 % účtu" in out
+
+
+# --- třetí revize ---------------------------------------------------------------
+
+def test_failing_stop_loss_backs_off_exponentially(tmp_path):
+    """Úspěšná cena nesmí nulovat prodlevu, když prodej pořád selhává (poplatek za každý pokus)."""
+    rpc = Rpc()
+    ex = live(rpc, FakeJupiter(price=0.0001), confirmed=True)
+    sent = []
+
+    def failing(q, journal=None):
+        sent.append(1)
+        raise SwapFailed("skluz")
+    ex._execute = failing
+    bot, state, notes = bot_with(tmp_path, ex)
+    t = NOW
+    for _ in range(240):  # hodina po 15 s
+        bot.now = lambda t=t: t
+        bot.check_exits()
+        t += 15
+    assert len(sent) <= 7  # 1, 2, 4, 8, 16, 32 min – ne 60×
+    assert sum("nepovedl" in m for m in notes.messages) == 1
+
+
+def test_healthy_price_check_resets_old_failures(tmp_path):
+    bot, state, _ = bot_with(tmp_path, live(Rpc(), FakeJupiter(price=0.0004)))
+    pos = state.positions[MINT]
+    pos.exit_failures = 8
+    bot.check_exits()  # nic se neprodává
+    assert pos.exit_failures == 0
+
+
+def test_replayed_partial_sell_after_crash_is_not_sold_again(tmp_path):
+    rpc = Rpc()
+    ex = live(rpc, FakeJupiter(price=0.0004), confirmed=False)
+    bot, state, _ = bot_with(tmp_path, ex)
+    signal = sell_signal(0.5)
+    with pytest.raises(PendingTx):
+        bot.on_sell(TRADER, signal)
+    pos = state.positions[MINT]
+    assert pos.pending_trader_sig == signal.signature
+    # restart: stejný prodej tradera se přečte znovu, náš první prodej mezitím prošel
+    rpc.status, rpc.balance = "ok", OURS // 2
+    sent = []
+    ex._execute = lambda q, journal=None: (sent.append(1), ("sigX", True))[1]
+    bot.on_sell(TRADER, signal)
+    assert sent == []
+    bot.check_exits()
+    assert state.positions[MINT].token_raw == OURS // 2 and sent == []
+
+
+def test_second_partial_sell_while_first_pending_sells_share_of_remainder(tmp_path):
+    rpc = Rpc()
+    ex = live(rpc, FakeJupiter(price=0.0004), confirmed=False)
+    bot, state, _ = bot_with(tmp_path, ex)
+    with pytest.raises(PendingTx):
+        bot.on_sell(TRADER, sell_signal(0.5))
+    rpc.status, rpc.balance = "ok", OURS // 2  # první polovina prošla
+    amounts = []
+
+    def execute(q, journal=None):
+        amounts.append(journal["amount"])
+        rpc.balance -= journal["amount"]
+        return "sigY", True
+    ex._execute = execute
+    second = SwapSignal(side="sell", wallet=WALLET, mint=MINT, signature="ts2", block_time=NOW + 6,
+                        token_amount_raw=1, decimals=6, quote="SOL", quote_amount=0.1, sell_fraction=0.5)
+    bot.on_sell(TRADER, second)
+    assert amounts == [OURS // 4]  # polovina ze zbytku, ne celý zbytek
+    assert state.positions[MINT].token_raw == OURS // 4
+
+
+def test_request_applied_once_even_if_file_cannot_be_deleted(tmp_path, monkeypatch):
+    bot, state, notes = bot_with(tmp_path, live(Rpc()))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(f"state_dir: {tmp_path}\ntraders:\n  - name: orangie\n    wallet: {WALLET}\n")
+    main(["--config", str(cfg), "reset-equity"])
+    monkeypatch.setattr("pathlib.Path.unlink", lambda self, *a, **k: (_ for _ in ()).throw(PermissionError("ro")))
+    for _ in range(3):
+        bot.apply_requests()
+        state.start_equity, state.drawdown_notified = 1.0, True  # pojistka pak zase sepne
+    assert state.drawdown_notified  # druhé a třetí kolo požadavek znovu neprovedlo
+    assert sum("resetována" in m for m in notes.messages) == 1
+    assert sum("nejde smazat" in m for m in notes.messages) == 1
+
+
+def test_unreadable_requests_folder_does_not_crash(tmp_path, monkeypatch):
+    bot, state, _ = bot_with(tmp_path, live(Rpc()))
+    (tmp_path / "requests").mkdir()
+    monkeypatch.setattr("pathlib.Path.is_dir", lambda self: (_ for _ in ()).throw(PermissionError("no")))
+    bot.apply_requests()
+
+
+def test_unpause_works_for_any_trader_name(tmp_path):
+    bot, state, notes = bot_with(tmp_path, live(Rpc()))
+    state.paused_traders["cupsey/alt"] = "test"
+    state.save()
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(f"state_dir: {tmp_path}\ntraders:\n  - name: orangie\n    wallet: {WALLET}\n")
+    main(["--config", str(cfg), "unpause", "cupsey/alt"])
+    bot.apply_requests()
+    assert "cupsey/alt" not in state.paused_traders
+
+
+def test_paper_buy_skipped_when_jupiter_rejects_key(tmp_path):
+    from test_bot import make_bot
+    from fixtures import buy_tx
+
+    class NoKey(FakeJupiter):
+        def quote_buy(self, mint, lamports, slippage):
+            raise JupiterError("quote selhal: HTTP 401", transient=False, route=False)
+    bot, rpc, state, _, notes = make_bot(tmp_path, jup=NoKey())
+    rpc.add(buy_tx(2.0, 1000, sig="b1"))
+    bot.poll_once()
+    assert state.positions == {}  # žádný „nákup“ za cenu tradera
+    assert any("API klíč" in m for m in notes.messages)
