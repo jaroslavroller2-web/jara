@@ -300,6 +300,54 @@ def test_halt_twice_and_resume_when_not_halted(tmp_path):
     assert "▶️ Nákupy nebyly zastavené, není co obnovit." in notes.messages
 
 
+def test_halt_after_resume_wins_regardless_of_file_names(tmp_path, monkeypatch):
+    """Oba požadavky čekají naráz (bot stojí / jedno kolo): halt-* se podle názvu řadí před
+    resume-*, ale platit musí poslední zadaný příkaz – halt."""
+    clock = iter(range(10**18, 10**18 + 100))
+    monkeypatch.setattr("time.time_ns", lambda: next(clock))
+    bot, rpc, state, jup, notes = make_bot(tmp_path)
+    bot.halt("původní důvod")
+    cfg = write_cfg(tmp_path)
+    main(["--config", str(cfg), "resume"])
+    main(["--config", str(cfg), "halt", "dvojitý", "nákup"])
+    names = sorted(p.name for p in (tmp_path / "requests").glob("*.json"))
+    assert names[0].startswith("halt-")  # podle názvu by halt šel první
+    bot.apply_requests()
+    assert state.halted == "dvojitý nákup"
+    assert State.load(tmp_path, 5).halted == "dvojitý nákup"
+    assert list((tmp_path / "requests").glob("*.json")) == []
+
+
+def test_resume_after_halt_wins(tmp_path, monkeypatch):
+    clock = iter(range(10**18, 10**18 + 100))
+    monkeypatch.setattr("time.time_ns", lambda: next(clock))
+    bot, rpc, state, jup, notes = make_bot(tmp_path)
+    cfg = write_cfg(tmp_path)
+    main(["--config", str(cfg), "halt"])
+    main(["--config", str(cfg), "resume"])
+    bot.apply_requests()
+    assert state.halted is None
+
+
+def test_requests_from_older_cli_are_ordered_by_time(tmp_path):
+    """Požadavky bez "seq" (starší verze) se řadí podle "at", bez něj podle času souboru."""
+    bot, rpc, state, jup, notes = make_bot(tmp_path)
+    folder = tmp_path / "requests"
+    folder.mkdir()
+    (folder / "resume-a.json").write_text(json.dumps({"id": "a", "action": "resume", "at": "2026-01-01T10:00:00"}))
+    (folder / "halt-b.json").write_text(json.dumps({"id": "b", "action": "halt", "reason": "staré",
+                                                    "at": "2026-01-01T10:00:05"}))
+    bot.apply_requests()
+    assert state.halted == "staré"
+
+    (folder / "halt-c.json").write_text(json.dumps({"id": "c", "action": "halt", "reason": "x"}))
+    (folder / "resume-d.json").write_text(json.dumps({"id": "d", "action": "resume"}))
+    os.utime(folder / "resume-d.json", ns=(1, 10**18))
+    os.utime(folder / "halt-c.json", ns=(1, 10**18 + 1))  # halt zadán později
+    bot.apply_requests()
+    assert state.halted == "x"
+
+
 def test_halt_default_reason(tmp_path):
     bot, rpc, state, jup, notes = make_bot(tmp_path)
     main(["--config", str(write_cfg(tmp_path)), "halt"])

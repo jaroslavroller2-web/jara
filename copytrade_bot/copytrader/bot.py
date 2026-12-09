@@ -6,6 +6,7 @@ import logging
 import signal as signals
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -795,6 +796,21 @@ class CopyBot:
             watcher.stop()
         self.notifier.send("⏹️ Bot zastaven (vše uloženo).")
 
+    @staticmethod
+    def _request_order(req: dict, path: Path) -> int:
+        """Čas vytvoření požadavku v ns: "seq" (nové), jinak "at" (starší verze), jinak mtime."""
+        seq = req.get("seq")
+        if isinstance(seq, int) and not isinstance(seq, bool):
+            return seq
+        try:
+            return int(datetime.fromisoformat(str(req["at"])).timestamp() * 1e9)
+        except (KeyError, ValueError, TypeError, OverflowError, OSError):
+            pass
+        try:
+            return path.stat().st_mtime_ns
+        except OSError:
+            return 0
+
     def apply_requests(self) -> None:
         """Příkazy z příkazové řádky (unpause, reset-equity, halt, resume) se zapíšou jako soubor do
         state/requests a provede je běžící bot – kdyby stav měnil přímo příkaz, bot by ho
@@ -806,7 +822,7 @@ class CopyBot:
         except OSError as exc:
             log.warning("Složku s požadavky nejde přečíst: %s", exc)
             return
-        changed = False
+        loaded = []
         for path in paths:
             try:
                 req = json.loads(path.read_text())
@@ -814,6 +830,11 @@ class CopyBot:
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 log.warning("Požadavek %s nejde přečíst: %s", path.name, exc)
                 continue
+            loaded.append((self._request_order(req, path), path.name, path, req, rid, action))
+        # v pořadí, v jakém je uživatel zadal – podle názvu by halt-* šel vždy před resume-*
+        loaded.sort(key=lambda item: item[:2])
+        changed = False
+        for _, _, path, req, rid, action in loaded:
             new = rid not in self.state.applied_requests
             if new:
                 changed = True

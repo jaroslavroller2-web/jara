@@ -131,6 +131,7 @@ def write_request(cfg, action: str, **data) -> Path:
     """Požadavek pro běžícího bota (provede ho do pár sekund, nebo hned po startu).
     Stav nezapisujeme přímo: běžící bot by ho při dalším uložení přepsal zpět."""
     import os
+    import time
     import uuid
 
     state_dir = Path(cfg.state_dir)
@@ -141,7 +142,9 @@ def write_request(cfg, action: str, **data) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     rid = uuid.uuid4().hex
     tmp = folder / f".{rid}.tmp"
-    tmp.write_text(json.dumps({"id": rid, "action": action, "at": datetime.now().isoformat(), **data}))
+    # "seq" určuje pořadí provedení (halt po resume musí vyhrát), název souboru ne
+    tmp.write_text(json.dumps({"id": rid, "action": action, "seq": time.time_ns(),
+                               "at": datetime.now().isoformat(), **data}))
     path = folder / f"{action}-{rid}.json"
     tmp.replace(path)  # bot nikdy neuvidí napůl zapsaný soubor
     return path
