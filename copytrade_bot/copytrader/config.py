@@ -30,6 +30,9 @@ class Config:
     max_price_impact_pct: float = 25.0
     max_entry_premium_pct: float = 30.0  # o kolik % dráž než trader ještě kupovat
     min_liquidity_usd: float = 10_000.0  # likvidita poolu podle DEX Screeneru, 0 = nekontrolovat
+    require_liquidity_data: bool = False  # bez údaje o likviditě (nový pool, výpadek) nekupovat
+    rug_checks: bool = True  # nekupovat tokeny s mint/freeze authority a nebezpečnými rozšířeními
+    max_roundtrip_loss_pct: float = 20.0  # test prodejnosti: kolik % by se ztratilo okamžitým prodejem, 0 = vypnuto
     slippage_bps: int = 1500
     priority_fee_lamports: int = 100_000
 
@@ -37,6 +40,8 @@ class Config:
     max_open_positions: int = 10
     max_total_sol: float = 1.0
     sol_reserve: float = 0.02
+    max_daily_loss_sol: float = 0.3  # po takové realizované ztrátě za den už nekupovat, 0 = vypnuto
+    trader_max_loss_sol: float = 0.3  # tradera, na jehož kopiích ztratíme tolik, pozastavit, 0 = vypnuto
 
     # Papírové obchodování
     paper_start_sol: float = 5.0

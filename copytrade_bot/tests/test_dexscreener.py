@@ -1,6 +1,7 @@
 import pytest
+import requests
 
-from copytrader.dexscreener import DexScreenerError, TokenStats, summarize_pairs
+from copytrader.dexscreener import DexScreener, DexScreenerError, TokenStats, summarize_pairs
 from fixtures import MINT, buy_tx
 from test_bot import make_bot
 
@@ -21,7 +22,7 @@ def test_summarize_sums_pools_and_ignores_other_tokens():
     assert s.pair_created_at == 1796000000
 
 
-def test_summarize_bonding_curve_has_no_liquidity():
+def test_summarize_only_curve_pairs():
     s = summarize_pairs([pair(dex="pumpfun", liq=None, cap=21409.96)], MINT)
     assert s.liquidity_usd is None and s.bonding_curve and s.market_cap_usd == pytest.approx(21409.96)
 
@@ -65,10 +66,83 @@ def test_enough_liquidity_bought_and_reported(tmp_path):
     assert "likvidita $26,873" in (tmp_path / "trades.csv").read_text()
 
 
-def test_bonding_curve_allowed(tmp_path):
-    state, msgs = run(tmp_path, FakeDex(stats(None, bonding=True)))
-    assert MINT in state.positions
-    assert any("bonding curve, mcap $50,000" in m for m in msgs)
+def curve_buy_tx():
+    tx = buy_tx(2.0, 5_000_000_000, sig="b1")
+    tx["transaction"]["message"]["accountKeys"].append(
+        {"pubkey": "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P", "signer": False, "writable": False})
+    return tx
+
+
+def test_trader_buying_on_bonding_curve_skips_liquidity_check(tmp_path):
+    dex = FakeDex(stats(1))
+    bot, rpc, state, _, notes = make_bot(tmp_path, dex=dex)
+    rpc.add(curve_buy_tx())
+    bot.poll_once()
+    assert MINT in state.positions and dex.calls == 0
+    assert any("bonding curve" in m for m in notes.messages)
+
+
+def test_graduated_token_with_stale_curve_pair_is_checked():
+    # pump.fun token už na pumpswap ($1.9k), DEX Screener pořád ukazuje i starou křivku
+    s = summarize_pairs([pair(dex="pumpswap", liq=1918.56), pair(dex="pumpfun", liq=None)], MINT)
+    assert s.liquidity_usd == pytest.approx(1918.56) and not s.bonding_curve
+
+
+def test_require_liquidity_data_blocks_unknown(tmp_path):
+    state, msgs = run(tmp_path, FakeDex(None), require_liquidity_data=True)
+    assert state.positions == {}
+    assert any("DEX Screener token nezná a require_liquidity_data" in m for m in msgs)
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self.payload
+
+
+class FakeSession:
+    def __init__(self, payload=None, exc=None):
+        self.payload, self.exc, self.calls = payload, exc, 0
+
+    def get(self, url, timeout):
+        self.calls += 1
+        assert "/token-pairs/v1/solana/" in url
+        if self.exc:
+            raise self.exc
+        return FakeResponse(self.payload)
+
+
+@pytest.mark.parametrize("payload", [[pair(liq="n/a")], {"error": "x"}, [{**pair(), "pairCreatedAt": "x"}]])
+def test_malformed_payload_is_dexscreener_error(payload):
+    d = DexScreener(clock=lambda: 0.0)
+    d.session = FakeSession(payload)
+    with pytest.raises(DexScreenerError):
+        d.token_stats(MINT)
+
+
+def test_junk_entries_ignored():
+    d = DexScreener(clock=lambda: 0.0)
+    d.session = FakeSession([None, "x"])
+    assert d.token_stats(MINT) is None
+
+
+def test_cooldown_after_failure():
+    t = [0.0]
+    d = DexScreener(clock=lambda: t[0])
+    d.session = FakeSession(exc=requests.Timeout("slow"))
+    with pytest.raises(DexScreenerError):
+        d.token_stats(MINT)
+    with pytest.raises(DexScreenerError, match="chvíli se neptám"):
+        d.token_stats(MINT)
+    assert d.session.calls == 1
+    t[0] = 61
+    d.session = FakeSession([pair()])
+    assert d.token_stats(MINT).liquidity_usd == pytest.approx(16392.92)
 
 
 @pytest.mark.parametrize("dex", [FakeDex(down=True), FakeDex(None)])

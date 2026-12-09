@@ -55,11 +55,22 @@ Doporučené nastavení:
 python -m copytrader run
 ```
 
-Stav pozic a zisk/ztráta (v druhém terminálu):
+Stav pozic, zisk/ztráta za dnešek a skóre traderů (v druhém terminálu):
 
 ```bash
 python -m copytrader status
 ```
+
+Skóre ukazuje pro každého tradera: kolik nákupů bot zkopíroval, kolik filtry přeskočily,
+kolik pozic je uzavřených, úspěšnost a zisk/ztráta z kopií. Když kopie jednoho tradera
+ztratí víc než `trader_max_loss_sol`, bot ho pozastaví (přijde oznámení) a jeho nákupy
+už nekopíruje; prodeje otevřených pozic dál ano. Znovu zapnout: zastav bota (Ctrl+C), pak
+
+```bash
+python -m copytrader unpause orangie
+```
+
+a bota znovu spusť. Limit ztráty se pak počítá od nuly, historie zůstane.
 
 Všechny obchody se zapisují do `state/trades.csv`, otevírá se v Excelu.
 
@@ -148,10 +159,15 @@ Až budeš mít aspoň pár týdnů papírových výsledků a budou kladné:
 | `max_copy_delay_sec` | starší obchod už nekopírovat, cena mezitím mohla vyletět |
 | `max_price_impact_pct` | nekupovat, když by náš nákup moc pohnul cenou (mrtvá likvidita) |
 | `max_entry_premium_pct` | nekupovat, když je cena už o víc % výš, než za kolik koupil trader (zbytek jeho růstu už je pryč). U traderů platících USDC se přepočítá přes cenu SOL |
-| `min_liquidity_usd` | nekupovat token, který má podle DEX Screeneru v poolech méně než tolik $ (výchozí 10 000). Malá likvidita = při prodeji ztratíš hodně na skluzu, nebo pool někdo vytáhne. Tokeny ještě na pump.fun bonding curve se nekontrolují (křivka je vždy vykoupí). Když DEX Screener nejde nebo token nezná, nákup projde a chrání ho `max_price_impact_pct`. 0 = vypnuto |
+| `min_liquidity_usd` | nekupovat token, který má podle DEX Screeneru ve všech poolech dohromady méně než tolik $ (výchozí 10 000). Malá likvidita = při prodeji ztratíš hodně na skluzu, nebo pool někdo vytáhne. Když trader kupuje na bonding curve (pump.fun, Meteora DBC, LaunchLab, Moonshot, boop – pozná se z jeho transakce), nekontroluje se: křivka tokeny vždy vykoupí. 0 = vypnuto |
+| `require_liquidity_data` | `false`: když DEX Screener nejde nebo token ještě nezná (úplně nový pool), nákup projde a hlídá ho jen test prodejnosti. `true`: takové nákupy přeskočit |
+| `rug_checks` | přeskočit token, kde tvůrce může dotisknout tokeny (mint authority), zmrazit je (freeze authority), nebo má Token-2022 past: daň z převodu, trvalý delegát (může tokeny vzít), transfer hook, nepřevoditelnost, pozastavení. Pump.fun tokeny projdou, authority odebírá. Koncentraci držitelů zatím nekontroluje (veřejné RPC to nedá, s Helius jde přidat) |
+| `max_roundtrip_loss_pct` | test prodejnosti: před nákupem se Jupiter zeptá, za kolik by šlo koupené hned prodat. Když prodat nejde (honeypot) nebo by se ztratilo víc než tolik % (daň, mizerná likvidita), nekupuje. Výchozí 20 |
 | `slippage_bps` | povolený skluz, 1500 = 15 % |
 | `max_open_positions`, `max_total_sol` | strop na počet pozic a na celkem vložené SOL |
 | `sol_reserve` | kolik SOL nechat vždy na poplatky |
+| `max_daily_loss_sol` | denní limit ztráty: když realizovaná ztráta za dnešek (místní čas) dosáhne tolika SOL, bot do půlnoci nekupuje. Prodeje kopíruje dál. Počítá jen uzavřené obchody, ne propad otevřených pozic |
+| `trader_max_loss_sol` | když kopie jednoho tradera ztratí tolik SOL, bot ho pozastaví (viz `status` a `unpause`) |
 
 ## Na co si dát pozor
 

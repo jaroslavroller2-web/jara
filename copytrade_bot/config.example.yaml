@@ -13,7 +13,10 @@ min_trader_buy_sol: 0.5       # kopírovat jen nákupy, kde trader dal aspoň to
 max_copy_delay_sec: 60        # starší obchod už nekopírovat (cena mezitím mohla vyletět)
 max_price_impact_pct: 25      # nekupovat, když by náš nákup pohnul cenou víc než o tolik %
 max_entry_premium_pct: 30     # nekupovat, když je cena už o víc než tolik % výš, než za kolik koupil trader
-min_liquidity_usd: 10000     # nekupovat token, který má v poolu méně než $10k (DEX Screener). 0 = vypnuto. Bonding curve (pump.fun) se nekontroluje
+min_liquidity_usd: 10000      # nekupovat token, který má v poolech méně než $10k (DEX Screener). 0 = vypnuto. Nákupy na bonding curve (pump.fun) se nekontrolují
+require_liquidity_data: false # true = nekupovat, když DEX Screener likviditu nezná (nový pool, výpadek)
+rug_checks: true              # nekupovat, když tvůrce může dotisknout/zmrazit tokeny nebo má token nebezpečná rozšíření
+max_roundtrip_loss_pct: 20    # test prodejnosti: nekupovat, když by okamžitý prodej ztratil víc % (honeypot, daň). 0 = vypnuto
 slippage_bps: 1500            # povolený skluz 15 % (memecoiny jsou divoké)
 priority_fee_lamports: 100000 # priority fee 0.0001 SOL, aby transakce prošla rychle (jen live)
 
@@ -21,6 +24,8 @@ priority_fee_lamports: 100000 # priority fee 0.0001 SOL, aby transakce prošla r
 max_open_positions: 10        # max. počet současně držených tokenů
 max_total_sol: 1.0            # max. SOL vložených ve všech pozicích dohromady
 sol_reserve: 0.02             # tolik SOL vždy nechat v peněžence na poplatky
+max_daily_loss_sol: 0.3       # po realizované ztrátě 0.3 SOL za den do půlnoci nekupovat (prodeje dál). 0 = vypnuto
+trader_max_loss_sol: 0.3      # když kopie jednoho tradera ztratí 0.3 SOL, přestat ho kopírovat. 0 = vypnuto
 
 # --- Papírové obchodování ---
 paper_start_sol: 5.0          # simulovaný počáteční zůstatek

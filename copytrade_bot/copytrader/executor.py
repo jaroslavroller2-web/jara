@@ -63,7 +63,23 @@ class BaseExecutor:
                 f"cena je už o {premium:.0f} % výš než nákup tradera "
                 f"(limit {self.cfg.max_entry_premium_pct:.0f} %)"
             )
+        self._roundtrip_check(signal, lamports, quote)
         return quote, premium
+
+    def _roundtrip_check(self, signal: SwapSignal, lamports: int, quote: dict) -> None:
+        """Test prodejnosti (honeypot): dá se to, co koupíme, hned zase prodat a za kolik?"""
+        limit = self.cfg.max_roundtrip_loss_pct
+        if limit <= 0:
+            return
+        try:
+            back = self.jup.quote_sell(signal.mint, int(quote["outAmount"]), self.cfg.slippage_bps)
+        except JupiterError as exc:
+            raise SkipTrade(f"token nejde prodat zpět (možný honeypot): {exc}") from exc
+        loss = (1 - int(back["outAmount"]) / lamports) * 100
+        if loss > limit:
+            raise SkipTrade(
+                f"okamžitý prodej by ztratil {loss:.0f} % (limit {limit:.0f} %) – daň nebo mizerná likvidita"
+            )
 
     def available_sol(self) -> float:
         raise NotImplementedError

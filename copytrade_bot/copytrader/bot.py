@@ -10,7 +10,8 @@ from .dexscreener import DexScreener, DexScreenerError
 from .executor import BaseExecutor, SkipTrade
 from .notify import Notifier
 from .parser import LAMPORTS_PER_SOL, SwapSignal, parse_swap
-from .rpc import SolanaRpc
+from .rpc import RpcError, SolanaRpc
+from .rugcheck import mint_risks
 from .state import Position, State, log_trade
 
 log = logging.getLogger("copytrader")
@@ -85,6 +86,8 @@ class CopyBot:
             else:
                 self.on_sell(trader, signal)
         except SkipTrade as exc:
+            if signal.side == "buy":
+                self.state.score(trader.name).skipped += 1
             self.notifier.send(f"⏭️ Nekopíruji {signal.side} {short(signal.mint)} od {trader.name}: {exc}")
         except Exception as exc:
             log.exception("Neočekávaná chyba")
@@ -101,6 +104,13 @@ class CopyBot:
             f"https://dexscreener.com/solana/{signal.mint}"
         )
 
+        if trader.name in self.state.paused_traders:
+            raise SkipTrade(f"trader je pozastavený ({self.state.paused_traders[trader.name]})")
+        if cfg.max_daily_loss_sol > 0 and self.today_pnl() <= -cfg.max_daily_loss_sol:
+            raise SkipTrade(
+                f"denní limit ztráty {cfg.max_daily_loss_sol} SOL dosažen ({self.today_pnl():+.3f} SOL), "
+                "dnes už nekupuji"
+            )
         if signal.block_time and self.now() - signal.block_time > cfg.max_copy_delay_sec:
             raise SkipTrade(f"obchod je starší než {cfg.max_copy_delay_sec:.0f} s")
         if signal.sol_amount is not None and signal.sol_amount < cfg.min_trader_buy_sol:
@@ -114,6 +124,7 @@ class CopyBot:
         if self.executor.available_sol() - cfg.buy_amount_sol < cfg.sol_reserve:
             raise SkipTrade("málo SOL v peněžence")
 
+        self.check_rug(signal)
         liquidity = self.check_liquidity(signal)
 
         lamports = int(cfg.buy_amount_sol * LAMPORTS_PER_SOL)
@@ -131,6 +142,7 @@ class CopyBot:
             entry_signature=fill.signature,
             trader_entry_signature=signal.signature,
         )
+        self.state.score(trader.name).copied += 1
         log_trade(cfg.state_dir, {
             "mode": cfg.mode, "side": "buy", "trader": trader.name, "mint": signal.mint,
             "sol": round(fill.sol, 6), "tokens": fill.token_raw / 10**signal.decimals,
@@ -149,28 +161,36 @@ class CopyBot:
     def check_liquidity(self, signal: SwapSignal) -> str:
         """Přeskočí token s malou likviditou. Vrací poznámku pro log/oznámení.
 
-        Když DEX Screener nejde nebo token ještě nezná, nákup nebrzdí: chrání ho
-        pak limit dopadu na cenu z Jupiteru (max_price_impact_pct)."""
+        Kupuje-li trader na bonding curve (pump.fun apod.), likvidita se nekontroluje:
+        křivka tokeny vždy vykoupí. Jinak se sečte likvidita všech normálních poolů.
+        Když DEX Screener nejde nebo token ještě nezná (čerstvý pool), nákup projde –
+        zbývá jen test okamžitého prodeje (max_roundtrip_loss_pct) a dopad na cenu.
+        U úplně nového malého poolu to nestačí; kdo chce jistotu, nastaví
+        require_liquidity_data: true.
+        """
         minimum = self.cfg.min_liquidity_usd
         if not self.dex or minimum <= 0:
             return ""
+        if signal.bonding_curve:
+            return "bonding curve"
         try:
             stats = self.dex.token_stats(signal.mint)
         except DexScreenerError as exc:
             log.warning("DEX Screener nedostupný, likviditu nekontroluji: %s", exc)
-            return "likvidita neověřena"
-        if stats is None:
-            return "DEX Screener token nezná"
-        if stats.liquidity_usd is None:
-            if stats.bonding_curve:
-                cap = f", mcap ${stats.market_cap_usd:,.0f}" if stats.market_cap_usd else ""
-                return f"bonding curve{cap}"
-            return "likvidita neuvedena"
-        if stats.liquidity_usd < minimum:
-            raise SkipTrade(
-                f"malá likvidita ${stats.liquidity_usd:,.0f} (minimum ${minimum:,.0f})"
-            )
-        return f"likvidita ${stats.liquidity_usd:,.0f}"
+            stats, note = None, "likvidita neověřena (DEX Screener nejde)"
+        else:
+            note = "DEX Screener token nezná"
+        if stats is not None and stats.liquidity_usd is not None:
+            if stats.liquidity_usd < minimum:
+                raise SkipTrade(
+                    f"malá likvidita ${stats.liquidity_usd:,.0f} (minimum ${minimum:,.0f})"
+                )
+            return f"likvidita ${stats.liquidity_usd:,.0f}"
+        if stats is not None:
+            note = "likvidita neuvedena"
+        if self.cfg.require_liquidity_data:
+            raise SkipTrade(f"{note} a require_liquidity_data je zapnuté")
+        return note
 
     # --- prodej ----------------------------------------------------------
 
@@ -194,9 +214,11 @@ class CopyBot:
         pnl = fill.sol - cost_part
         pos.token_raw -= sold
         pos.cost_sol -= cost_part
-        if full_exit or pos.token_raw <= 0:
+        pos.realized_pnl_sol += pnl
+        closed = full_exit or pos.token_raw <= 0
+        if closed:
             del self.state.positions[signal.mint]
-        self.state.realized_pnl_sol += pnl
+        self.record_pnl(trader, pnl, closed, pos.realized_pnl_sol)
 
         log_trade(self.cfg.state_dir, {
             "mode": self.cfg.mode, "side": "sell", "trader": trader.name, "mint": signal.mint,
@@ -210,6 +232,54 @@ class CopyBot:
             f"za {fill.sol:.3f} SOL ({sign}{pnl:.3f} SOL). Celkem realizováno: "
             f"{self.state.realized_pnl_sol:+.3f} SOL"
         )
+
+    # --- riziko: rug check, denní limit, skóre traderů --------------------
+
+    def day(self) -> str:
+        return time.strftime("%Y-%m-%d", time.localtime(self.now()))
+
+    def today_pnl(self) -> float:
+        return self.state.daily_pnl_sol.get(self.day(), 0.0)
+
+    def check_rug(self, signal: SwapSignal) -> None:
+        if not self.cfg.rug_checks:
+            return
+        try:
+            account = self.rpc.get_account_info(signal.mint)
+        except RpcError as exc:
+            log.warning("Rug check nešel provést (%s), pokračuji", exc)
+            return
+        risks = mint_risks(account)
+        if risks:
+            raise SkipTrade("riziko rug: " + ", ".join(risks))
+
+    def record_pnl(self, trader: Trader, pnl: float, closed: bool, position_pnl: float) -> None:
+        cfg, state = self.cfg, self.state
+        state.realized_pnl_sol += pnl
+        state.add_daily_pnl(self.day(), pnl)
+        score = state.score(trader.name)
+        score.pnl_sol += pnl
+        if closed:
+            score.closed += 1
+            score.wins += position_pnl > 0
+
+        if (cfg.trader_max_loss_sol > 0 and trader.name not in state.paused_traders
+                and score.pnl_sol - score.loss_base_sol <= -cfg.trader_max_loss_sol):
+            reason = (f"kopie ztratily {score.pnl_sol - score.loss_base_sol:+.3f} SOL "
+                      f"(limit {cfg.trader_max_loss_sol})")
+            state.paused_traders[trader.name] = reason
+            self.notifier.send(
+                f"⏸️ Pozastavuji kopírování {trader.name}: {reason}. Otevřené pozice dál prodávám s ním. "
+                f"Znovu zapnout: zastav bota, python -m copytrader unpause {trader.name}, spusť bota"
+            )
+        today = self.today_pnl()
+        if (cfg.max_daily_loss_sol > 0 and today <= -cfg.max_daily_loss_sol
+                and state.daily_limit_notified != self.day()):
+            state.daily_limit_notified = self.day()
+            self.notifier.send(
+                f"🛑 Denní limit ztráty: dnes {today:+.3f} SOL (limit {cfg.max_daily_loss_sol} SOL). "
+                "Do půlnoci nové nákupy nekopíruji, prodeje ano."
+            )
 
     # --- smyčka ----------------------------------------------------------
 

@@ -98,3 +98,10 @@ def test_usdc_sell_with_rent_refund_uses_usdc():
     s = parse_swap(tx, WALLET)
     assert s.side == "sell" and s.quote == "USDC"
     assert abs(s.quote_amount - 554.728) < 1e-6 and s.sell_fraction == 1.0
+
+
+def test_bonding_curve_trade_detected_from_program_key():
+    tx = buy_tx(1.0, 1000)
+    assert parse_swap(tx, WALLET).bonding_curve is False
+    tx["meta"]["loadedAddresses"] = {"writable": [], "readonly": ["6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"]}
+    assert parse_swap(tx, WALLET).bonding_curve is True

@@ -18,6 +18,7 @@ class Position:
     opened_at: float
     entry_signature: str | None = None
     trader_entry_signature: str | None = None
+    realized_pnl_sol: float = 0.0  # zisk/ztráta z dosavadních částečných prodejů
 
     @property
     def token_amount(self) -> float:
@@ -31,6 +32,10 @@ class State:
     positions: dict[str, Position] = field(default_factory=dict)  # mint -> pozice
     paper_sol_balance: float = 0.0
     realized_pnl_sol: float = 0.0
+    daily_pnl_sol: dict[str, float] = field(default_factory=dict)  # "2026-12-09" -> realizováno ten den
+    trader_stats: dict[str, "TraderScore"] = field(default_factory=dict)
+    paused_traders: dict[str, str] = field(default_factory=dict)  # jméno -> důvod
+    daily_limit_notified: str = ""  # den, kdy už přišlo oznámení o denním limitu
 
     @classmethod
     def load(cls, state_dir: str | Path, paper_start_sol: float) -> "State":
@@ -44,6 +49,10 @@ class State:
             positions={m: Position(**p) for m, p in raw.get("positions", {}).items()},
             paper_sol_balance=raw.get("paper_sol_balance", paper_start_sol),
             realized_pnl_sol=raw.get("realized_pnl_sol", 0.0),
+            daily_pnl_sol=raw.get("daily_pnl_sol", {}),
+            trader_stats={n: TraderScore(**s) for n, s in raw.get("trader_stats", {}).items()},
+            paused_traders=raw.get("paused_traders", {}),
+            daily_limit_notified=raw.get("daily_limit_notified", ""),
         )
 
     def save(self) -> None:
@@ -56,6 +65,10 @@ class State:
                     "positions": {m: asdict(p) for m, p in self.positions.items()},
                     "paper_sol_balance": self.paper_sol_balance,
                     "realized_pnl_sol": self.realized_pnl_sol,
+                    "daily_pnl_sol": self.daily_pnl_sol,
+                    "trader_stats": {n: asdict(s) for n, s in self.trader_stats.items()},
+                    "paused_traders": self.paused_traders,
+                    "daily_limit_notified": self.daily_limit_notified,
                 },
                 indent=2,
             )
@@ -65,6 +78,30 @@ class State:
     @property
     def invested_sol(self) -> float:
         return sum(p.cost_sol for p in self.positions.values())
+
+    def score(self, trader: str) -> "TraderScore":
+        return self.trader_stats.setdefault(trader, TraderScore())
+
+    def add_daily_pnl(self, day: str, pnl: float) -> None:
+        self.daily_pnl_sol[day] = self.daily_pnl_sol.get(day, 0.0) + pnl
+        for old in sorted(self.daily_pnl_sol)[:-31]:  # drž jen poslední měsíc
+            del self.daily_pnl_sol[old]
+
+
+@dataclass
+class TraderScore:
+    """Jak dopadají naše kopie obchodů jednoho tradera."""
+
+    copied: int = 0  # kolik nákupů jsme zkopírovali
+    skipped: int = 0  # kolik nákupů filtry přeskočily
+    closed: int = 0  # kolik pozic je celé prodaných
+    wins: int = 0  # z toho se ziskem
+    pnl_sol: float = 0.0  # realizovaný zisk/ztráta z kopií
+    loss_base_sol: float = 0.0  # pnl_sol v okamžiku posledního unpause (limit ztráty se měří od něj)
+
+    @property
+    def winrate(self) -> float | None:
+        return self.wins / self.closed if self.closed else None
 
 
 TRADE_FIELDS = [

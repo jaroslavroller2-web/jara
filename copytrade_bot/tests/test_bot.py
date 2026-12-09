@@ -27,6 +27,11 @@ class FakeRpc:
     def get_transaction(self, sig):
         return dict(self.history)[sig]
 
+    mint_info: dict = {"mintAuthority": None, "freezeAuthority": None, "decimals": 6}
+
+    def get_account_info(self, address):
+        return {"data": {"parsed": {"type": "mint", "info": self.mint_info}}}
+
 
 class FakeJupiter:
     """Cena: 1 token (6 desetinných míst) = `price` SOL."""

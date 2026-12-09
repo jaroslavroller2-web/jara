@@ -15,8 +15,18 @@ STABLE_MINTS = {USDC_MINT, USDT_MINT}
 LAMPORTS_PER_SOL = 1_000_000_000
 
 # Změny SOL menší než tohle (poplatky, rent token účtu) nepovažujeme za obchod.
-MIN_SOL_CHANGE_LAMPORTS = 1_000_000
-RENT_LIKE_LAMPORTS = 10_000_000  # 0.01 SOL  # 0.001 SOL
+MIN_SOL_CHANGE_LAMPORTS = 1_000_000  # 0.001 SOL
+# Vrácený rent za zavřený token účet (~0.002 SOL) je menší než tohle.
+RENT_LIKE_LAMPORTS = 10_000_000  # 0.01 SOL
+
+# Programy launchpadů, kde token obchoduje proti „bonding curve“ (ještě nemá pool).
+BONDING_CURVE_PROGRAMS = {
+    "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",  # pump.fun
+    "dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN",  # Meteora Dynamic Bonding Curve
+    "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj",  # Raydium LaunchLab
+    "MoonCVVNZFSYkqNXP6bxHLPL6QQJiMagDL3qcqUQTrG",  # Moonshot
+    "boop8hVGQGqehUK2iVEMEnMrL5RbjywRzHKBmBE7ry4",  # boop.fun
+}
 
 
 @dataclass
@@ -31,6 +41,7 @@ class SwapSignal:
     quote: str  # "SOL" | "USDC" | "USDT"
     quote_amount: float  # kolik SOL/USD trader utratil (buy) nebo dostal (sell)
     sell_fraction: float = 0.0  # jakou část své pozice trader prodal (0–1)
+    bonding_curve: bool = False  # obchod šel přes bonding curve launchpadu (token ještě nemá pool)
 
     @property
     def sol_amount(self) -> float | None:
@@ -59,6 +70,12 @@ def _owner_token_balances(entries: list[dict] | None, wallet: str) -> dict[str, 
         prev = out.get(e["mint"], (0, decimals))[0]
         out[e["mint"]] = (prev + amount, decimals)
     return out
+
+
+def _all_keys(tx: dict) -> set[str]:
+    keys = {k["pubkey"] if isinstance(k, dict) else k for k in tx["transaction"]["message"]["accountKeys"]}
+    loaded = (tx.get("meta") or {}).get("loadedAddresses") or {}
+    return keys | set(loaded.get("writable") or []) | set(loaded.get("readonly") or [])
 
 
 def _account_index(tx: dict, wallet: str) -> int | None:
@@ -128,6 +145,7 @@ def parse_swap(tx: dict, wallet: str, signature: str | None = None) -> SwapSigna
         block_time=tx.get("blockTime"),
         decimals=decimals,
         quote=quote,
+        bonding_curve=not BONDING_CURVE_PROGRAMS.isdisjoint(_all_keys(tx)),
     )
     if delta > 0 and quote_delta < 0:
         return SwapSignal(side="buy", token_amount_raw=delta, quote_amount=-quote_delta, **common)

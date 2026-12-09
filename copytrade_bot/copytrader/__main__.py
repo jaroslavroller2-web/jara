@@ -1,7 +1,8 @@
 """Příkazová řádka:
 
     python -m copytrader run              # spustí bota
-    python -m copytrader status           # otevřené pozice a zisk/ztráta
+    python -m copytrader status           # pozice, zisk/ztráta, skóre traderů
+    python -m copytrader unpause JMENO    # znovu kopírovat pozastaveného tradera
     python -m copytrader inspect WALLET   # ukáže poslední obchody peněženky (ověření)
     python -m copytrader stats            # kolik obchodů denně traderi dělají
 """
@@ -53,6 +54,10 @@ def cmd_status(args) -> None:
     if cfg.mode == "paper":
         print(f"Papírový zůstatek: {state.paper_sol_balance:.4f} SOL (start {cfg.paper_start_sol})")
     print(f"Realizovaný zisk/ztráta: {state.realized_pnl_sol:+.4f} SOL")
+    today = state.daily_pnl_sol.get(datetime.now().strftime("%Y-%m-%d"), 0.0)
+    limit = f" (denní limit -{cfg.max_daily_loss_sol} SOL)" if cfg.max_daily_loss_sol > 0 else ""
+    print(f"Dnes: {today:+.4f} SOL{limit}")
+    print_scorecard(cfg, state)
     if not state.positions:
         print("Žádné otevřené pozice.")
         return
@@ -70,6 +75,38 @@ def cmd_status(args) -> None:
         total_value += value
         print(f"{short(pos.mint):<12}{pos.trader:<12}{pos.cost_sol:>12.4f}{value_s:>13}{pnl_s:>9}")
     print(f"\nCelkem vloženo {total_cost:.4f} SOL, aktuální hodnota ~{total_value:.4f} SOL")
+
+
+def print_scorecard(cfg, state) -> None:
+    names = [t.name for t in cfg.traders] + [n for n in state.trader_stats if n not in {t.name for t in cfg.traders}]
+    print(f"\n{'trader':<12}{'kopií':>7}{'přeskoč.':>9}{'uzavř.':>8}{'úspěš.':>8}{'P/L SOL':>10}  stav")
+    for name in names:
+        s = state.trader_stats.get(name)
+        if s is None:
+            s_copied = s_skipped = s_closed = 0
+            win, pnl = "-", 0.0
+        else:
+            s_copied, s_skipped, s_closed = s.copied, s.skipped, s.closed
+            win = "-" if s.winrate is None else f"{s.winrate * 100:.0f} %"
+            pnl = s.pnl_sol
+        enabled = next((t.enabled for t in cfg.traders if t.name == name), False)
+        status = ("POZASTAVEN: " + state.paused_traders[name]) if name in state.paused_traders else (
+            "sleduji" if enabled else "vypnutý v configu")
+        print(f"{name:<12}{s_copied:>7}{s_skipped:>9}{s_closed:>8}{win:>8}{pnl:>+10.4f}  {status}")
+
+
+def cmd_unpause(args) -> None:
+    cfg = load_config(args.config)
+    state = State.load(cfg.state_dir, cfg.paper_start_sol)
+    if args.trader not in state.paused_traders:
+        print(f"{args.trader} není pozastavený. Pozastavení: {', '.join(state.paused_traders) or 'nikdo'}")
+        return
+    del state.paused_traders[args.trader]
+    score = state.trader_stats.get(args.trader)
+    if score is not None:
+        score.loss_base_sol = score.pnl_sol  # limit ztráty se počítá znovu od teď
+    state.save()
+    print(f"{args.trader} znovu kopíruji, limit ztráty se počítá od teď. Spusť bota.")
 
 
 def cmd_inspect(args) -> None:
@@ -123,6 +160,9 @@ def main(argv: list[str] | None = None) -> None:
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("run", help="spustit bota").set_defaults(func=cmd_run)
     sub.add_parser("status", help="pozice a zisk/ztráta").set_defaults(func=cmd_status)
+    un = sub.add_parser("unpause", help="znovu zapnout pozastaveného tradera (bot musí být zastavený)")
+    un.add_argument("trader")
+    un.set_defaults(func=cmd_unpause)
     ins = sub.add_parser("inspect", help="poslední obchody peněženky")
     ins.add_argument("wallet")
     ins.add_argument("--limit", type=int, default=30)

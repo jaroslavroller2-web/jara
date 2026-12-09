@@ -75,6 +75,10 @@ class SolanaRpc:
             time.sleep(0.5 * (i + 1))
         return None
 
+    def get_account_info(self, address: str) -> dict | None:
+        res = self.call("getAccountInfo", [address, {"encoding": "jsonParsed", "commitment": "confirmed"}])
+        return (res or {}).get("value")
+
     def get_balance(self, address: str) -> int:
         res = self.call("getBalance", [address, {"commitment": "confirmed"}])
         return int(res["value"])
