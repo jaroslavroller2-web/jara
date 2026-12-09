@@ -17,12 +17,13 @@ import logging
 import re
 import sys
 from datetime import datetime
+from pathlib import Path
 
-from .bot import CopyBot, short
+from .bot import CopyBot, buy_size, short
 from .config import load_config
 from .dexscreener import DexScreener
 from .xsignal import XClient
-from .executor import LiveExecutor, PaperExecutor
+from .executor import LiveExecutor, PaperExecutor, SkipTrade
 from .jupiter import Jupiter, JupiterError
 from .notify import Notifier
 from .parser import LAMPORTS_PER_SOL, parse_swap
@@ -61,12 +62,15 @@ def cmd_status(args) -> None:
     print(f"Režim: {cfg.mode}")
     if cfg.mode == "paper":
         print(f"Papírový zůstatek: {state.paper_sol_balance:.4f} SOL (start {cfg.paper_start_sol})")
-        if cfg.position_pct > 0:
-            equity = state.paper_sol_balance + state.invested_sol
-            size = min(equity * cfg.position_pct / 100, cfg.buy_amount_sol)
-            small = " – pod min_buy_sol, bot nekupuje" if size < cfg.min_buy_sol else ""
-            print(f"Příští nákup: {size:.4f} SOL ({cfg.position_pct:g} % z {equity:.3f} SOL){small}")
+        try:
+            size = buy_size(cfg, state.paper_sol_balance, state.invested_sol)
+            print(f"Příští nákup: {size:.4f} SOL")
+        except SkipTrade as exc:
+            print(f"Příští nákup: žádný – {exc}")
     print(f"Realizovaný zisk/ztráta: {state.realized_pnl_sol:+.4f} SOL")
+    requests = sorted(p.name for p in (Path(cfg.state_dir) / "requests").glob("*"))
+    if requests:
+        print(f"Čeká na provedení botem: {', '.join(requests)}")
     if state.pending_buys:
         print(f"Nepotvrzené nákupy: {len(state.pending_buys)} (bot je ověřuje)")
     if state.drawdown_notified:
@@ -113,19 +117,25 @@ def print_scorecard(cfg, state) -> None:
         print(f"{name:<12}{s_copied:>7}{s_skipped:>9}{s_closed:>8}{win:>8}{pnl:>+10.4f}{dumps:>8}  {status}")
 
 
+def write_request(cfg, name: str) -> Path:
+    """Požadavek pro běžícího bota (provede ho do pár sekund, nebo hned po startu).
+    Stav nezapisujeme přímo: běžící bot by ho při dalším uložení přepsal zpět."""
+    folder = Path(cfg.state_dir) / "requests"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / name
+    path.write_text(datetime.now().isoformat())
+    return path
+
+
 def cmd_unpause(args) -> None:
     cfg = load_config(args.config)
-    state = State.load(cfg.state_dir, cfg.paper_start_sol)
+    state = State.load(cfg.state_dir, cfg.paper_start_sol)  # jen čtení
     if args.trader not in state.paused_traders:
         print(f"{args.trader} není pozastavený. Pozastavení: {', '.join(state.paused_traders) or 'nikdo'}")
         return
-    del state.paused_traders[args.trader]
-    score = state.trader_stats.get(args.trader)
-    if score is not None:
-        score.loss_base_sol = score.pnl_sol  # limit ztráty se počítá znovu od teď
-        score.recent_exits = []  # rychlé prodeje taky
-    state.save()
-    print(f"{args.trader} znovu kopíruji, limit ztráty se počítá od teď. Spusť bota.")
+    write_request(cfg, f"unpause-{args.trader}")
+    print(f"{args.trader}: znovu kopírovat – bot to provede do pár sekund (když neběží, hned po spuštění). "
+          "Limit ztráty a rychlé prodeje se počítají od té chvíle. Přijde oznámení.")
 
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
@@ -165,10 +175,9 @@ def add_trader_text(text: str, entry: dict) -> str:
 
 def cmd_reset_equity(args) -> None:
     cfg = load_config(args.config)
-    state = State.load(cfg.state_dir, cfg.paper_start_sol)
-    state.start_equity, state.drawdown_notified = None, False
-    state.save()
-    print("Pojistka kapitálu se počítá znovu od dalšího nákupu (např. po vkladu nebo výběru). Spusť bota.")
+    write_request(cfg, "reset-equity")
+    print("Pojistka kapitálu se bude počítat znovu od dalšího nákupu (např. po vkladu nebo výběru). "
+          "Bot to provede do pár sekund (když neběží, hned po spuštění). Přijde oznámení.")
 
 
 def cmd_add_trader(args) -> None:
@@ -320,7 +329,7 @@ def main(argv: list[str] | None = None) -> None:
     ad.add_argument("--x", help="jeho účet na X, např. orangie")
     ad.add_argument("--rpc")
     ad.set_defaults(func=cmd_add_trader)
-    un = sub.add_parser("unpause", help="znovu zapnout pozastaveného tradera (bot musí být zastavený)")
+    un = sub.add_parser("unpause", help="znovu zapnout pozastaveného tradera (běžící bot to převezme)")
     un.add_argument("trader")
     un.set_defaults(func=cmd_unpause)
     ins = sub.add_parser("inspect", help="poslední obchody peněženky")

@@ -40,8 +40,10 @@ class Jupiter:
         except (requests.RequestException, ValueError) as exc:
             raise JupiterError(f"quote selhal: {exc}") from exc
         if resp.status_code != 200 or "outAmount" not in data:
-            transient = resp.status_code == 429 or resp.status_code >= 500
-            raise JupiterError(f"quote selhal: HTTP {resp.status_code} {data}", transient=transient)
+            # Jen odpověď „pro tenhle token cesta není“ znamená neprodejný token (rug). Cokoli
+            # jiného (401/403 klíč, 404, výpadek, limit) je problém Jupiteru, ne tokenu.
+            raise JupiterError(f"quote selhal: HTTP {resp.status_code} {data}",
+                               transient=not is_route_error(resp.status_code, data))
         return data
 
     def quote_buy(self, mint: str, lamports: int, slippage_bps: int) -> dict:
@@ -81,6 +83,17 @@ class Jupiter:
         if resp.status_code != 200 or "swapTransaction" not in data:
             raise JupiterError(f"swap selhal: HTTP {resp.status_code} {data}")
         return data["swapTransaction"]
+
+
+ROUTE_ERROR_MARKERS = ("route", "not_tradable", "not tradable", "market_not_found", "no market")
+
+
+def is_route_error(status_code: int, data) -> bool:
+    """Jupiter říká, že token nejde vyměnit (žádná cesta / neobchodovatelný)."""
+    if status_code not in (200, 400, 404, 422):
+        return False
+    text = str(data).lower()
+    return any(m in text for m in ROUTE_ERROR_MARKERS)
 
 
 def priority_fee_param(mode: str, fixed_lamports: int, max_lamports: int, jito_tip: int) -> int | dict:

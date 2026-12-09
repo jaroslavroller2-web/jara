@@ -78,6 +78,8 @@ def test_trader_dumping_on_copiers_gets_paused(tmp_path):
     cfg = tmp_path / "config.yaml"
     cfg.write_text(f"state_dir: {tmp_path}\ntraders:\n  - name: orangie\n    wallet: {WALLET}\n")
     main(["--config", str(cfg), "unpause", "orangie"])
+    bot.apply_requests()  # provede běžící bot
+    assert "orangie" not in state.paused_traders
     s = State.load(tmp_path, 5)
     assert s.trader_stats["orangie"].recent_exits == [] and s.trader_stats["orangie"].quick_dumps == 3
 

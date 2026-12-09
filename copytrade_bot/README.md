@@ -1,7 +1,7 @@
 # Copytrader – kopírování memecoin traderů (Kimchi, Orangie…)
 
 Bot sleduje Solana peněženky vybraných traderů. Jakmile trader nakoupí memecoin,
-pošle ti oznámení a obchod zkopíruje pevnou částkou v SOL. Když trader prodá,
+pošle ti oznámení a obchod zkopíruje částkou podle velikosti účtu (výchozí 5 %). Když trader prodá,
 bot prodá stejný podíl své pozice: 50 % → 50 %, všechno → všechno.
 
 **Výchozí režim je papírový (`mode: paper`).** Bot nic skutečně nekupuje, jen simuluje
@@ -64,13 +64,14 @@ python -m copytrader status
 Skóre ukazuje pro každého tradera: kolik nákupů bot zkopíroval, kolik filtry přeskočily,
 kolik pozic je uzavřených, úspěšnost a zisk/ztráta z kopií. Když kopie jednoho tradera
 ztratí víc než `trader_max_loss_sol`, bot ho pozastaví (přijde oznámení) a jeho nákupy
-už nekopíruje; prodeje otevřených pozic dál ano. Znovu zapnout: zastav bota (Ctrl+C), pak
+už nekopíruje; prodeje otevřených pozic dál ano. Znovu zapnout (bot může běžet):
 
 ```bash
 python -m copytrader unpause orangie
 ```
 
-a bota znovu spusť. Limit ztráty se pak počítá od nuly, historie zůstane.
+Běžící bot to převezme do pár sekund a pošle oznámení (když neběží, hned po spuštění).
+Limit ztráty se pak počítá od nuly, historie zůstane.
 
 Všechny obchody se zapisují do `state/trades.csv`, otevírá se v Excelu.
 
@@ -139,6 +140,10 @@ Aktualizace na novou verzi: spusť znovu příkaz z bodu 2 (nastavení a histori
 Bot běží pod vlastním uživatelem bez práv roota a smí zapisovat jen do `state/`. Když spadne
 nebo se server restartuje, systemd ho za 10 s spustí znovu. Každý den pošle na Telegram
 „💓 Bot běží“ – když zpráva nepřijde, něco je špatně.
+
+Restart je bezpečný i uprostřed obchodu: každou transakci si bot zapíše do `state/state.json`
+ještě před odesláním. Po startu ji dohledá na blockchainu – nekoupí podruhé a prodej
+nezaúčtuje jako ztrátu. Při `systemctl stop` nejdřív dokončí rozdělaný obchod (max. 3 min).
 
 ## Ověření peněženek (stav 9. 12. 2026)
 
@@ -309,7 +314,7 @@ a strop 30 %.
 | `trader_max_loss_sol` | když kopie jednoho tradera ztratí tolik SOL, bot ho pozastaví (viz `status` a `unpause`) |
 | `rebuy_cooldown_min` | prodaný token tolik minut (výchozí 240) znovu nekupovat, ani když ho trader koupí znovu. Orangie sám přiznal, že ztrácí právě opakovaným nákupem coinu, na kterém už vydělal ([X](https://x.com/orangie/status/1841682922987831606)) |
 | `quick_dump_sec`, `max_quick_dumps` | když trader z naší kopie poprvé prodá do 60 s po našem nákupu a my na tom proděláme, je to „rychlý prodej“. 3 z posledních 10 kopií = bot ho pozastaví (může prodávat do kopírovačů, nebo je na kopírování moc rychlý). Počet je ve `status` ve sloupci „rychlé“ |
-| `max_drawdown_pct` | pojistka celého účtu: když kapitál (volné SOL + vložené v pozicích) klesne o tolik % od prvního nákupu (výchozí 40), bot přestane kupovat a ozve se. Prodeje běží dál. Pokračovat (nebo po vkladu/výběru): `python -m copytrader reset-equity` |
+| `max_drawdown_pct` | pojistka celého účtu: když kapitál (volné SOL + vložené v pozicích) klesne o tolik % od prvního nákupu (výchozí 40), bot přestane kupovat a ozve se. Prodeje běží dál. Pokračovat (nebo po vkladu/výběru): `python -m copytrader reset-equity` (bot může běžet, převezme to sám) |
 | `heartbeat_hours` | jednou za tolik hodin (výchozí 24) zpráva „💓 Bot běží“ se souhrnem. Když nepřijde, bot nejede |
 | `close_token_accounts` | live: po prodeji celé pozice zavřít prázdný token účet. Vrátí ~0.002 SOL nájmu, u obchodu za 0.1 SOL je to ~2 % |
 | `paper_tx_cost_sol` | papír: kolik SOL odečíst za každou simulovanou transakci (poplatek sítě a priority fee, výchozí 0.001). Papírové výsledky pak nejsou lepší, než by byly naživo |

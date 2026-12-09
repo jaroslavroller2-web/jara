@@ -9,6 +9,8 @@ WorkingDirectory=/opt/copytrader/copytrade_bot
 ExecStart=/opt/copytrader/.venv/bin/python -m copytrader run
 Restart=always
 RestartSec=10
+# Při stop/restart bot dokončí rozdělaný obchod (čekání na potvrzení až 90 s) a uloží stav.
+TimeoutStopSec=180
 # Bezpečnost: bot smí zapisovat jen do state/, zbytek systému vidí jen pro čtení.
 NoNewPrivileges=true
 ProtectSystem=strict

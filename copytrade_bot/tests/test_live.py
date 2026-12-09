@@ -38,7 +38,7 @@ class Rpc:
 def live(rpc, confirmed=True, **cfg):
     ex = LiveExecutor(Config(mode="live", private_key=str(Keypair()), max_roundtrip_loss_pct=0, **cfg),
                       FakeJupiter(), rpc)
-    ex._execute = lambda quote: ("sigL", confirmed)
+    ex._execute = lambda quote, journal=None: ("sigL", confirmed)
     return ex
 
 

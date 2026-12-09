@@ -38,7 +38,7 @@ class FakeRpc:
         from copytrader.rpc import RpcError
 
         if self.holders is None:
-            raise RpcError("getTokenLargestAccounts selhalo: HTTP 403")
+            raise RpcError("getTokenLargestAccounts selhalo: HTTP 403", unsupported=True)
         return self.holders
 
 
@@ -215,8 +215,8 @@ def test_live_executor_signs_jupiter_transaction():
             sent["tx"] = VersionedTransaction.from_bytes(base64.b64decode(b64))
             return "sigX"
 
-        def wait_for_confirmation(self, sig):
-            return True
+        def wait_for_status(self, sig):
+            return "ok"
 
     cfg = Config(mode="live", private_key=str(kp))
     ex = LiveExecutor(cfg, Jup(), Rpc())
@@ -249,7 +249,7 @@ def test_live_execute_survives_rpc_errors_after_signing():
         def send_transaction(self, b64):
             raise RpcError("sendTransaction selhalo: HTTP 503")
 
-        def wait_for_confirmation(self, sig):
+        def wait_for_status(self, sig):
             raise RpcError("getSignatureStatuses selhalo: HTTP 429")
 
     sig, confirmed = LiveExecutor(Config(mode="live", private_key=str(kp)), Jup(), Rpc())._execute({})

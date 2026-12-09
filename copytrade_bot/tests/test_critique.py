@@ -47,6 +47,13 @@ def test_drawdown_stop_blocks_buys_and_notifies_once(tmp_path):
     cfg.write_text(f"state_dir: {tmp_path}\ntraders:\n  - name: orangie\n    wallet: {WALLET}\n")
     state.save()
     main(["--config", str(cfg), "reset-equity"])
+    # příkaz jen zadá požadavek – stav mění běžící bot (jinak by ho při uložení přepsal zpět)
+    assert (tmp_path / "requests" / "reset-equity").exists()
+    state.save()  # běžící bot uloží svůj stav – požadavek se tím neztratí
+    bot.apply_requests()
+    assert state.start_equity is None and not state.drawdown_notified
+    assert not (tmp_path / "requests" / "reset-equity").exists()
+    assert any("Pojistka kapitálu resetována" in m for m in notes.messages)
     s = State.load(tmp_path, 5)
     assert s.start_equity is None and not s.drawdown_notified
 

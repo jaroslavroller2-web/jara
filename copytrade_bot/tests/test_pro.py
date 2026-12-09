@@ -59,8 +59,8 @@ def _live(mode, monkeypatch):
             seen["rpc"] = b64
             return "sig"
 
-        def wait_for_confirmation(self, sig):
-            return True
+        def wait_for_status(self, sig):
+            return "ok"
 
     class Resp:
         def raise_for_status(self):

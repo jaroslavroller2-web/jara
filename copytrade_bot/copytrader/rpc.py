@@ -10,14 +10,27 @@ import requests
 log = logging.getLogger(__name__)
 
 
-# Odpovědi, které znamenají „tohle RPC metodu nepodporuje / nepovolí“ – opakovat nemá smysl.
-UNSUPPORTED_MARKERS = ("403", "-32601", "-32602", "personal token", "not supported", "Method not found")
+# JSON-RPC kódy a texty chyb, které znamenají „tohle RPC metodu nepodporuje / nepovolí“.
+# Posuzuje se jen strukturovaná odpověď (HTTP status, error.code, error.message), nikdy text
+# výjimky – ten obsahuje URL (API klíč) nebo čísla slotů, kde se „403“ najde náhodou.
+UNSUPPORTED_CODES = (-32601, -32602)
+UNSUPPORTED_TEXTS = ("personal token", "not supported", "method not found")
 
 
 class RpcError(Exception):
-    @property
-    def unsupported(self) -> bool:
-        return any(m in str(self) for m in UNSUPPORTED_MARKERS)
+    def __init__(self, message: str, unsupported: bool = False):
+        super().__init__(message)
+        self.unsupported = unsupported
+
+
+def _rpc_error_unsupported(error) -> bool:
+    if isinstance(error, dict):
+        if error.get("code") in UNSUPPORTED_CODES:
+            return True
+        message = str(error.get("message", ""))
+    else:
+        message = str(error)
+    return any(t in message.lower() for t in UNSUPPORTED_TEXTS)
 
 
 class SolanaRpc:
@@ -31,27 +44,31 @@ class SolanaRpc:
     def call(self, method: str, params: list | None = None, retries: int | None = None) -> Any:
         delay = 0.5
         last_err: Exception | None = None
+        unsupported = False
         retries = self.retries if retries is None else retries
         for attempt in range(retries + 1):
             self._id += 1
             payload = {"jsonrpc": "2.0", "id": self._id, "method": method, "params": params or []}
             try:
                 resp = self.session.post(self.url, json=payload, timeout=self.timeout)
+                if resp.status_code == 403:  # RPC metodu nepovolí (např. veřejné publicnode)
+                    raise RpcError(f"{method}: HTTP 403", unsupported=True)
                 if resp.status_code == 429 or resp.status_code >= 500:
                     raise RpcError(f"HTTP {resp.status_code}")
                 resp.raise_for_status()
                 data = resp.json()
                 if "error" in data:
-                    raise RpcError(f"{method}: {data['error']}")
+                    raise RpcError(f"{method}: {data['error']}", unsupported=_rpc_error_unsupported(data["error"]))
                 return data.get("result")
             except (requests.RequestException, RpcError, ValueError) as exc:
                 last_err = exc
-                if any(m in str(exc) for m in UNSUPPORTED_MARKERS):
+                if isinstance(exc, RpcError) and exc.unsupported:
+                    unsupported = True
                     break  # metodu RPC nepodporuje – další pokusy jen zdržují
                 if attempt < retries:
                     time.sleep(delay)
                     delay = min(delay * 2, 8)
-        raise RpcError(f"{method} selhalo: {last_err}")
+        raise RpcError(f"{method} selhalo: {last_err}", unsupported=unsupported)
 
     # --- pohodlné obálky -------------------------------------------------
 
@@ -145,9 +162,9 @@ class SolanaRpc:
             return "ok"
         return None
 
-    def wait_for_confirmation(self, signature: str, timeout: float = 90.0) -> bool:
-        """True = potvrzeno bez chyby, False = selhala nebo zatím nevíme (mohla projít později –
-        volající to ověří). Chyby RPC během čekání nejsou konec, zkouší se dál."""
+    def wait_for_status(self, signature: str, timeout: float = 90.0) -> str | None:
+        """"ok" = potvrzeno, "failed" = na chainu s chybou (už neprojde), None = zatím nevíme
+        (mohla projít později – volající to ověří). Chyby RPC během čekání nejsou konec."""
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
@@ -156,7 +173,10 @@ class SolanaRpc:
                 log.warning("Stav transakce %s teď nejde zjistit: %s", signature[:12], exc)
                 status = None
             if status:
-                return status == "ok"
+                return status
             time.sleep(1.0)
         log.warning("Transakce %s nebyla potvrzena do %ss", signature, timeout)
-        return False
+        return None
+
+    def wait_for_confirmation(self, signature: str, timeout: float = 90.0) -> bool:
+        return self.wait_for_status(signature, timeout) == "ok"

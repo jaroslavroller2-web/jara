@@ -230,6 +230,8 @@ def test_unpause_cli_keeps_history_and_resets_loss_counter(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "POZASTAVEN" in out and "-0.0750" in out
     main(["--config", str(cfg), "unpause", "orangie"])
+    assert "orangie" in State.load(tmp_path, 5).paused_traders  # zatím jen požadavek
+    bot.apply_requests()
     s = State.load(tmp_path, 5)
     assert "orangie" not in s.paused_traders
     assert s.trader_stats["orangie"].pnl_sol == pytest.approx(-0.075)

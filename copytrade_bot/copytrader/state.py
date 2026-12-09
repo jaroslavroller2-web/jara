@@ -34,6 +34,8 @@ class Position:
     exit_failures: int = 0  # neúspěšné pokusy o prodej za sebou
     next_exit_try: float = 0.0  # dřív se o prodej nepokoušet (prodleva po chybách)
     unsellable_since: float | None = None  # od kdy Jupiter token neprodá
+    trader_sold_at: float | None = None  # kdy trader z pozice poprvé prodal
+    dump_check_pending: bool = False  # „rychlý prodej“ se vyhodnotí, až se náš prodej zaúčtuje
 
     @property
     def token_amount(self) -> float:
@@ -106,6 +108,17 @@ class State:
     def invested_sol(self) -> float:
         pending = sum(b.get("lamports", 0) for b in self.pending_buys.values()) / 1e9
         return sum(p.cost_sol for p in self.positions.values()) + pending
+
+    def unpause(self, trader: str) -> bool:
+        """Znovu kopírovat tradera; limit ztráty a rychlé prodeje se počítají od teď."""
+        if trader not in self.paused_traders:
+            return False
+        del self.paused_traders[trader]
+        score = self.trader_stats.get(trader)
+        if score is not None:
+            score.loss_base_sol = score.pnl_sol
+            score.recent_exits = []
+        return True
 
     def score(self, trader: str) -> "TraderScore":
         return self.trader_stats.setdefault(trader, TraderScore())

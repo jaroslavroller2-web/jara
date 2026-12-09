@@ -140,6 +140,9 @@ def load_config(path: str | Path = "config.yaml") -> Config:
         raise SystemExit("max_total_pct musí být 0–100")
     if cfg.buy_amount_sol <= 0:
         raise SystemExit("buy_amount_sol musí být kladné")
+    if cfg.position_pct > 0 and cfg.buy_amount_sol < cfg.min_buy_sol:
+        raise SystemExit(f"buy_amount_sol ({cfg.buy_amount_sol:g}) je strop nákupu a nesmí být menší než "
+                         f"min_buy_sol ({cfg.min_buy_sol:g}) – bot by nekoupil nikdy")
     if cfg.mode not in ("paper", "live"):
         raise SystemExit("mode musí být 'paper' nebo 'live'")
     if cfg.is_live and not cfg.private_key:

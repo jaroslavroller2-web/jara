@@ -46,7 +46,7 @@ def live(rpc, jup=None, confirmed=False, sold_on_chain=0, **cfg):
     ex = LiveExecutor(Config(mode="live", private_key=str(Keypair()), max_roundtrip_loss_pct=0,
                              trader_max_loss_sol=0, max_daily_loss_sol=0, **cfg), jup or FakeJupiter(), rpc)
 
-    def execute(quote):
+    def execute(quote, journal=None):
         rpc.balance -= sold_on_chain  # co se na chainu doopravdy stalo
         return "sigP", confirmed
     ex._execute = execute
@@ -86,16 +86,23 @@ def test_unconfirmed_take_profit_that_landed_is_booked_once(tmp_path, monkeypatc
     assert state.positions[MINT].token_raw == OURS // 2
 
 
-def test_failed_pending_sell_is_cleared_and_retried(tmp_path):
+def test_failed_pending_sell_backs_off_then_retries(tmp_path):
     rpc = Rpc()
     ex = live(rpc, FakeJupiter(price=0.0001), confirmed=False)
-    bot, state, _ = bot_with(tmp_path, ex)
+    bot, state, notes = bot_with(tmp_path, ex)
     bot.check_exits()  # stop loss odeslán, nepotvrzen
     assert state.positions[MINT].pending_sig == "sigP"
     rpc.status = "failed"
-    ex._execute = lambda q: (rpc.__setattr__("balance", 0), ("sigQ", True))[1]
-    bot.check_exits()  # selhaný se zahodí a prodá se znovu
-    assert state.positions == {} and state.realized_pnl_sol < 0
+    sent = []
+    ex._execute = lambda q, journal=None: (sent.append(1), rpc.__setattr__("balance", 0), ("sigQ", True))[2]
+    for _ in range(5):  # selhaný se zahodí, ale nový swap jde až po prodlevě (ne každých 15 s)
+        bot.check_exits()
+    pos = state.positions[MINT]
+    assert sent == [] and pos.pending_sig is None and pos.exit_failures == 1
+    assert sum("nepovedl" in m for m in notes.messages) == 1
+    bot.now = lambda: NOW + 61
+    bot.check_exits()
+    assert sent == [1] and state.positions == {} and state.realized_pnl_sol < 0
 
 
 def test_pending_sell_still_unknown_blocks_second_sale(tmp_path):
@@ -305,6 +312,6 @@ def test_rpc_unsupported_detection_and_no_retry(monkeypatch):
 
 def test_live_refuses_rpc_without_token_balances():
     rpc = Rpc()
-    rpc.balance_error = RpcError("getTokenAccountsByOwner selhalo: personal token")
+    rpc.balance_error = RpcError("getTokenAccountsByOwner selhalo: personal token", unsupported=True)
     with pytest.raises(SystemExit, match="Helius"):
         live(rpc).check_rpc()
