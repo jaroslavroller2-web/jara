@@ -120,7 +120,7 @@ def load_config(path: str | Path = "config.yaml") -> Config:
         raise SystemExit(f"Neznámé položky v {path}: {', '.join(sorted(unknown))}")
 
     cfg = Config(**raw, traders=traders)
-    cfg.rpc_url = os.environ.get("RPC_URL", cfg.rpc_url)
+    cfg.rpc_url = os.environ.get("RPC_URL") or cfg.rpc_url  # prázdné RPC_URL= v .env = výchozí
     cfg.private_key = os.environ.get("SOLANA_PRIVATE_KEY") or None
     cfg.telegram_token = os.environ.get("TELEGRAM_BOT_TOKEN") or None
     cfg.telegram_chat_id = os.environ.get("TELEGRAM_CHAT_ID") or None

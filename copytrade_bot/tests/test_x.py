@@ -241,3 +241,13 @@ def test_unfetchable_history_does_not_claim_wallet_is_idle(tmp_path, monkeypatch
     cli.main(["--config", str(p), "add-trader", "orangie", ORANGIE])
     out = capsys.readouterr().out
     assert "1 nešlo načíst" in out and "Pozor" not in out
+
+
+def test_empty_rpc_url_in_env_file_keeps_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("RPC_URL", raising=False)
+    (tmp_path / ".env").write_text("RPC_URL=\nTELEGRAM_BOT_TOKEN=\n")  # jak ho vytvoří cp .env.example .env
+    p = tmp_path / "config.yaml"
+    p.write_text(f"traders:\n  - name: o\n    wallet: {ORANGIE}\n")
+    cfg = load_config(p)
+    assert cfg.rpc_url == "https://solana-rpc.publicnode.com" and cfg.telegram_token is None
+    monkeypatch.delenv("RPC_URL", raising=False)
