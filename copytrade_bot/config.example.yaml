@@ -30,8 +30,9 @@ state_dir: state
 # POZOR – Orangie obchoduje přes appku FOMO. Jeho kolscan adresa sama obchody
 # nepodepisuje, objevuje se jen v cizích FOMO transakcích. Bot jeho nákupy zatím
 # nevidí, proto je vypnutý (viz README → "Traderi přes FOMO").
-# Kimchi na kolscanu není. Adresa z internetu (Gs5FHw…) drží ~667 000 SOL a podepisují
-# za ni jiné peněženky – nejspíš to není jeho osobní peněženka. Vypnuto.
+# Kimchi na kolscanu není. Adresa z internetu (Gs5FHw…, zdroj BTCC) drží ~668 SOL a za
+# posledních 22 h sama nic nepodepsala – stejně jako u Orangieho ji FOMO jen přikládá
+# k obchodům jiných uživatelů. Vypnuto.
 traders:
   - name: euris
     wallet: DfMxre4cKmvogbLrPigxmibVTTQDuzjdXojWzjCXXhzj

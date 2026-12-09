@@ -79,7 +79,7 @@ levný VPS (cca 100–150 Kč/měsíc).
 |---|---|---|
 | euris | `DfMxre4cKmvogbLrPigxmibVTTQDuzjdXojWzjCXXhzj` | ✅ z kolscan.io, obchoduje přímo, bot jeho obchody vidí. ~6 nákupů denně, medián 0,26 SOL, drží typicky 5 min |
 | orangie | `DuQabFqdC9eeBULVa7TTdZYxe8vK8ct5DZr4Xcf7docy` | ⚠️ z kolscan.io, ale obchoduje přes FOMO – viz níže. Vypnuto |
-| kimchi | `Gs5FHwYLrDBmCmiv5VhBLCvyiBmBYfcPedZDqR88GYeX` | ❌ na kolscan.io není. Adresa z internetu drží ~667 000 SOL a podepisují za ni jiné peněženky. Vypnuto |
+| kimchi | `Gs5FHwYLrDBmCmiv5VhBLCvyiBmBYfcPedZDqR88GYeX` | ❌ na kolscan.io není, adresa jen z článku BTCC. Drží ~668 SOL, sama nepodepisuje – stejný vzor jako Orangie. Vypnuto |
 
 Dalšího tradera přidáš do `traders:` v `config.yaml`. Adresy najdeš na kolscan.io.
 Před zapnutím ověř, že bot jeho obchody vidí:
@@ -95,10 +95,17 @@ Obchody v appce FOMO vypadají na blockchainu jinak než běžné obchody:
 - tokeny drží samostatná peněženka uživatele v appce;
 - platí se v USDC, ne v SOL.
 
-Orangieho kolscan adresa se v transakcích FOMO objevuje jen jako přiložený údaj
-(nepodepisuje, nemění zůstatek), u desítek cizích obchodů za hodinu. Nejspíš jde
-o lidi, kteří ve FOMO kopírují jeho obchody. Jeho vlastní FOMO peněženku se zatím
-nepodařilo najít. Až bude známá, bot ji umí sledovat stejně jako ostatní.
+Orangieho kolscan adresa (a stejně tak Kimchiho adresa z internetu) se v transakcích
+FOMO objevuje jen jako přiložený údaj: nepodepisuje, nemění zůstatek, a to u desítek
+cizích obchodů za hodinu. Ověřeno 9. 12. 2026: ti uživatelé Orangieho nekopírují,
+každý obchoduje jiné tokeny v jinou dobu. Adresa je tam nejspíš kvůli referral
+odměně (uživatelé se do FOMO registrovali přes jeho odkaz). Jejich obchody proto
+o Orangieho obchodech nic neříkají.
+
+Skutečnou obchodní peněženku tradera z FOMO najdeš na [fomowalletfinder.com](https://fomowalletfinder.com/):
+zadej jeho FOMO přezdívku (např. `orangie`, `kimchi1x`). Hledání chrání ověření „nejsem
+robot“, takže to musí udělat člověk v prohlížeči (2 nová hledání denně zdarma).
+Nalezenou adresu ověř příkazem `inspect` a přidej do `config.yaml`.
 
 ## Přepnutí na skutečné peníze
 
