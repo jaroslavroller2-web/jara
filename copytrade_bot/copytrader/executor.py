@@ -25,6 +25,7 @@ class Fill:
     sol: float
     price_source: str  # "jupiter" | "trader" | "chain" | "cost"
     signature: str | None = None
+    premium_pct: float | None = None  # o kolik % dráž jsme koupili než trader
 
 
 class BaseExecutor:
@@ -32,12 +33,37 @@ class BaseExecutor:
         self.cfg = cfg
         self.jup = jup
 
-    def _buy_quote(self, signal: SwapSignal, lamports: int) -> dict:
+    def trader_price_sol(self, signal: SwapSignal) -> float | None:
+        """Cena za 1 token v SOL, za kterou koupil trader (i když platil v USDC)."""
+        price = signal.price_sol()
+        if price is not None or signal.token_amount_raw == 0:
+            return price
+        try:  # trader platil stablecoinem -> přepočet přes cenu SOL
+            usd_per_token = signal.quote_amount / signal.token_amount
+            return usd_per_token / self.jup.sol_price_usd()
+        except (JupiterError, ZeroDivisionError):
+            return None
+
+    def entry_premium_pct(self, signal: SwapSignal, lamports: int, quote: dict) -> float | None:
+        trader = self.trader_price_sol(signal)
+        out = int(quote["outAmount"])
+        if not trader or out <= 0:
+            return None
+        ours = (lamports / LAMPORTS_PER_SOL) / (out / 10**signal.decimals)
+        return (ours / trader - 1) * 100
+
+    def _buy_quote(self, signal: SwapSignal, lamports: int) -> tuple[dict, float | None]:
         quote = self.jup.quote_buy(signal.mint, lamports, self.cfg.slippage_bps)
         impact = price_impact_pct(quote)
         if impact > self.cfg.max_price_impact_pct:
             raise SkipTrade(f"příliš velký dopad na cenu ({impact:.1f} %)")
-        return quote
+        premium = self.entry_premium_pct(signal, lamports, quote)
+        if premium is not None and premium > self.cfg.max_entry_premium_pct:
+            raise SkipTrade(
+                f"cena je už o {premium:.0f} % výš než nákup tradera "
+                f"(limit {self.cfg.max_entry_premium_pct:.0f} %)"
+            )
+        return quote, premium
 
     def available_sol(self) -> float:
         raise NotImplementedError
@@ -63,8 +89,8 @@ class PaperExecutor(BaseExecutor):
     def buy(self, signal: SwapSignal, lamports: int) -> Fill:
         sol = lamports / LAMPORTS_PER_SOL
         try:
-            quote = self._buy_quote(signal, lamports)
-            fill = Fill(int(quote["outAmount"]), sol, "jupiter")
+            quote, premium = self._buy_quote(signal, lamports)
+            fill = Fill(int(quote["outAmount"]), sol, "jupiter", premium_pct=premium)
         except JupiterError as exc:
             price = signal.price_sol()
             if not price:
@@ -132,14 +158,14 @@ class LiveExecutor(BaseExecutor):
 
     def buy(self, signal: SwapSignal, lamports: int) -> Fill:
         try:
-            quote = self._buy_quote(signal, lamports)
+            quote, premium = self._buy_quote(signal, lamports)
         except JupiterError as exc:
             raise SkipTrade(str(exc)) from exc
         sig = self._execute(quote)
         own = self._own_swap(sig, signal.mint, "buy")
         if own:
-            return Fill(own.token_amount_raw, own.quote_amount, "chain", sig)
-        return Fill(int(quote["outAmount"]), lamports / LAMPORTS_PER_SOL, "jupiter", sig)
+            return Fill(own.token_amount_raw, own.quote_amount, "chain", sig, premium_pct=premium)
+        return Fill(int(quote["outAmount"]), lamports / LAMPORTS_PER_SOL, "jupiter", sig, premium_pct=premium)
 
     def sell(self, position: Position, token_raw: int, signal: SwapSignal) -> Fill:
         actual = self.rpc.get_token_balance(self.pubkey, position.mint)

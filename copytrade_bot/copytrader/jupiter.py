@@ -1,9 +1,11 @@
 """Jupiter (DEX agregátor) – cenové nabídky a sestavení swap transakce."""
 from __future__ import annotations
 
+import time
+
 import requests
 
-from .parser import WSOL_MINT
+from .parser import USDC_MINT, WSOL_MINT
 
 
 class JupiterError(Exception):
@@ -42,6 +44,17 @@ class Jupiter:
 
     def quote_sell(self, mint: str, token_raw: int, slippage_bps: int) -> dict:
         return self.quote(mint, WSOL_MINT, token_raw, slippage_bps)
+
+    _sol_usd: tuple[float, float] | None = None  # (cena, čas)
+
+    def sol_price_usd(self) -> float:
+        """Kolik USD stojí 1 SOL (z nabídky 1 SOL -> USDC, cache 60 s)."""
+        if self._sol_usd and time.time() - self._sol_usd[1] < 60:
+            return self._sol_usd[0]
+        q = self.quote(WSOL_MINT, USDC_MINT, 1_000_000_000, 50)
+        price = int(q["outAmount"]) / 1_000_000
+        self._sol_usd = (price, time.time())
+        return price
 
     def swap_transaction(self, quote: dict, user_pubkey: str, priority_fee_lamports: int) -> str:
         """Vrátí nepodepsanou transakci v base64."""

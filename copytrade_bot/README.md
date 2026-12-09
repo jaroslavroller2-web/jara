@@ -126,6 +126,7 @@ Až budeš mít aspoň pár týdnů papírových výsledků a budou kladné:
 | `min_trader_buy_sol` | kopírovat jen nákupy, kde trader dal aspoň tolik (odfiltruje jeho "testovací" mini nákupy) |
 | `max_copy_delay_sec` | starší obchod už nekopírovat, cena mezitím mohla vyletět |
 | `max_price_impact_pct` | nekupovat, když by náš nákup moc pohnul cenou (mrtvá likvidita) |
+| `max_entry_premium_pct` | nekupovat, když je cena už o víc % výš, než za kolik koupil trader (zbytek jeho růstu už je pryč). U traderů platících USDC se přepočítá přes cenu SOL |
 | `slippage_bps` | povolený skluz, 1500 = 15 % |
 | `max_open_positions`, `max_total_sol` | strop na počet pozic a na celkem vložené SOL |
 | `sol_reserve` | kolik SOL nechat vždy na poplatky |

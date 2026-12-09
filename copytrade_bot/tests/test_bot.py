@@ -40,6 +40,11 @@ class FakeJupiter:
         tokens = lamports / 1e9 / self.price
         return {"outAmount": str(int(tokens * 1e6)), "priceImpactPct": self.impact}
 
+    def sol_price_usd(self):
+        if self.down:
+            raise JupiterError("down")
+        return 200.0
+
     def quote_sell(self, mint, token_raw, slippage):
         if self.down:
             raise JupiterError("down")
@@ -191,3 +196,34 @@ def test_live_executor_signs_jupiter_transaction():
     assert ex.pubkey == str(kp.pubkey())
     assert ex._execute({}) == "sigX"
     assert all(sent["tx"].verify_with_results())
+
+
+def test_skip_when_price_ran_far_above_trader(tmp_path):
+    # trader koupil za 0.0004 SOL/token, teď stojí 0.0006 (+50 %) -> nad limitem 30 %
+    bot, rpc, state, jup, notes = make_bot(tmp_path, jup=FakeJupiter(price=0.0006))
+    rpc.add(buy_tx(2.0, 5_000_000_000, sig="b1"))
+    bot.poll_once()
+    assert state.positions == {}
+    assert any("o 50 % výš" in m for m in notes.messages)
+
+
+def test_buy_when_premium_small_and_reported(tmp_path):
+    bot, rpc, state, jup, notes = make_bot(tmp_path, jup=FakeJupiter(price=0.00044))  # +10 %
+    rpc.add(buy_tx(2.0, 5_000_000_000, sig="b1"))
+    bot.poll_once()
+    assert MINT in state.positions
+    assert any("+10 % oproti traderovi" in m for m in notes.messages)
+
+
+def test_premium_for_trader_paying_usdc(tmp_path):
+    """Trader platí USDC: 400 USDC za 5000 tokenů = 0.08 $/token = 0.0004 SOL při SOL=200 $."""
+    from copytrader.executor import PaperExecutor
+    from copytrader.parser import SwapSignal
+
+    cfg = Config(state_dir=str(tmp_path))
+    ex = PaperExecutor(cfg, FakeJupiter(price=0.0005), State.load(tmp_path, 5))
+    sig = SwapSignal(side="buy", wallet=WALLET, mint=MINT, signature="x", block_time=NOW,
+                     token_amount_raw=5_000_000_000, decimals=6, quote="USDC", quote_amount=400.0)
+    assert ex.trader_price_sol(sig) == pytest.approx(0.0004)
+    quote = FakeJupiter(price=0.0005).quote_buy(MINT, 100_000_000, 100)
+    assert ex.entry_premium_pct(sig, 100_000_000, quote) == pytest.approx(25, abs=0.1)

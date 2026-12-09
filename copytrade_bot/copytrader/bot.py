@@ -130,10 +130,14 @@ class CopyBot:
             "mode": cfg.mode, "side": "buy", "trader": trader.name, "mint": signal.mint,
             "sol": round(fill.sol, 6), "tokens": fill.token_raw / 10**signal.decimals,
             "pnl_sol": "", "price_source": fill.price_source, "our_signature": fill.signature or "",
-            "trader_signature": signal.signature, "note": "",
+            "trader_signature": signal.signature,
+            "note": "" if fill.premium_pct is None else f"{fill.premium_pct:+.0f}% vs trader",
         })
         tag = "📝 PAPÍROVĚ" if cfg.mode == "paper" else "💸"
-        self.notifier.send(f"{tag} Koupeno {short(signal.mint)} za {fill.sol:.3f} SOL (kopie {trader.name})")
+        premium = "" if fill.premium_pct is None else f", cena {fill.premium_pct:+.0f} % oproti traderovi"
+        self.notifier.send(
+            f"{tag} Koupeno {short(signal.mint)} za {fill.sol:.3f} SOL (kopie {trader.name}{premium})"
+        )
 
     # --- prodej ----------------------------------------------------------
 

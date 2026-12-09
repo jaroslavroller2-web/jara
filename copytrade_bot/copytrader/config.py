@@ -27,6 +27,7 @@ class Config:
     min_trader_buy_sol: float = 0.5
     max_copy_delay_sec: float = 60.0
     max_price_impact_pct: float = 25.0
+    max_entry_premium_pct: float = 30.0  # o kolik % dráž než trader ještě kupovat
     slippage_bps: int = 1500
     priority_fee_lamports: int = 100_000
 
