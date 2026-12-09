@@ -41,7 +41,8 @@ cp config.example.yaml config.yaml && cp .env.example .env
 V `config.yaml` nastavíš tradery a limity, do `.env` patří klíče.
 
 Doporučené nastavení:
-1. **Helius RPC** (zdarma, https://www.helius.dev). Veřejné Solana RPC je pomalé
+1. **Helius RPC – nutné** (zdarma, https://www.helius.dev). Test 9. 12. 2026: veřejné RPC
+   po pár stovkách dotazů přestalo odpovídat na víc než 5 transakcí najednou. Veřejné Solana RPC je pomalé
    a rychle tě zablokuje. URL s klíčem dej do `.env` jako `RPC_URL`.
 2. **Telegram oznámení.** U @BotFather založ bota a token dej do `TELEGRAM_BOT_TOKEN`.
    Napiš botovi zprávu a svoje chat id zjisti u @userinfobot (`TELEGRAM_CHAT_ID`).
