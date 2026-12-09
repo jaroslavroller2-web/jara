@@ -27,6 +27,7 @@ class TokenStats:
     pairs: int
     bonding_curve: bool  # všechny nalezené pooly jsou bonding curve
     pair_created_at: float | None  # unix čas nejstaršího normálního poolu
+    symbol: str | None = None  # ticker tokenu (pro hledání na X)
 
 
 def summarize_pairs(pairs: list[dict], mint: str) -> TokenStats | None:
@@ -52,6 +53,8 @@ def summarize_pairs(pairs: list[dict], mint: str) -> TokenStats | None:
         pairs=len(pairs),
         bonding_curve=not pools,
         pair_created_at=min(created) if created else None,
+        symbol=next((p["baseToken"].get("symbol") for p in pairs
+                     if (p.get("baseToken") or {}).get("address") == mint and p["baseToken"].get("symbol")), None),
     )
 
 

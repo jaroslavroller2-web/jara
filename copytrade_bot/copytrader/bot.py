@@ -15,6 +15,7 @@ from .rpc import RpcError, SolanaRpc
 from .rugcheck import mint_risks, top_holders_pct
 from .state import Position, State, log_trade
 from .watcher import TradeWatcher, ws_url_from_rpc
+from .xsignal import XClient, log_signal
 
 log = logging.getLogger("copytrader")
 
@@ -36,6 +37,7 @@ class CopyBot:
         notifier: Notifier,
         now: Callable[[], float] = time.time,
         dex: DexScreener | None = None,
+        x: XClient | None = None,
     ):
         self.cfg = cfg
         self.rpc = rpc
@@ -44,6 +46,8 @@ class CopyBot:
         self.notifier = notifier
         self.now = now
         self.dex = dex
+        self.x = x
+        self._symbols: dict[str, str] = {}  # mint -> ticker z DEX Screeneru
         self._holders_off_until = 0.0  # RPC neumí indexované dotazy -> chvíli nezkoušet
 
     @property
@@ -103,9 +107,11 @@ class CopyBot:
 
     def on_buy(self, trader: Trader, signal: SwapSignal) -> None:
         cfg = self.cfg
+        x_profile = f" · https://x.com/{trader.x}" if trader.x else ""
         self.notifier.send(
             f"🟢 {trader.name} KOUPIL {short(signal.mint)} za {signal.quote_amount:.3f} {signal.quote}\n"
-            f"https://dexscreener.com/solana/{signal.mint}"
+            f"https://dexscreener.com/solana/{signal.mint}\n"
+            f"X: https://x.com/search?q={signal.mint}&f=live{x_profile}"
         )
 
         if trader.name in self.state.paused_traders:
@@ -162,6 +168,21 @@ class CopyBot:
         self.notifier.send(
             f"{tag} Koupeno {short(signal.mint)} za {fill.sol:.3f} SOL (kopie {trader.name}{premium}{liq})"
         )
+        if self.x:  # až po nákupu a na pozadí – kopie kvůli X nečeká
+            threading.Thread(target=self.report_x, args=(trader.name, signal.mint), daemon=True).start()
+
+    def report_x(self, trader_name: str, mint: str) -> None:
+        symbol = self._symbols.get(mint)
+        try:
+            buzz = self.x.buzz(mint, symbol)
+        except Exception as exc:  # běží na pozadí – chyba X nesmí nic shodit
+            log.warning("X nejde (%s)", exc)
+            return
+        top = buzz.top_authors[0] if buzz.top_authors else ("", 0)
+        log_signal(self.cfg.state_dir, {"trader": trader_name, "mint": mint, "symbol": symbol or "",
+                                        "posts": buzz.posts, "engagement": buzz.engagement,
+                                        "top_author": top[0], "top_followers": top[1]})
+        self.notifier.send(f"𝕏 {('$' + symbol) if symbol else short(mint)}: {buzz.summary()}")
 
     def check_liquidity(self, signal: SwapSignal) -> str:
         """Přeskočí token s malou likviditou. Vrací poznámku pro log/oznámení.
@@ -185,6 +206,8 @@ class CopyBot:
             stats, note = None, "likvidita neověřena (DEX Screener nejde)"
         else:
             note = "DEX Screener token nezná"
+        if stats is not None and stats.symbol:
+            self._symbols[signal.mint] = stats.symbol
         if stats is not None and stats.liquidity_usd is not None:
             if stats.liquidity_usd < minimum:
                 raise SkipTrade(

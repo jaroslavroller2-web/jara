@@ -95,12 +95,54 @@ levný VPS (cca 100–150 Kč/měsíc).
 | orangie | `83b2LMf12aLec92kur3duRA8VvUkLaXUtML31aCcZNCM` | ✅ FOMO peněženka z fomowalletfinder.com (verified). Sám podepisuje, obchoduje v USDC. Kolscan adresa `DuQab…` sama neobchoduje |
 | kimchi | `Gs5FHwYLrDBmCmiv5VhBLCvyiBmBYfcPedZDqR88GYeX` | ❌ na kolscan.io není, adresa jen z článku BTCC. Drží ~668 SOL, sama nepodepisuje – stejný vzor jako Orangie. Vypnuto |
 
-Dalšího tradera přidáš do `traders:` v `config.yaml`. Adresy najdeš na kolscan.io.
-Před zapnutím ověř, že bot jeho obchody vidí:
+Dalšího tradera přidáš příkazem (postup výběru je níž v části Kolscan):
+
+```bash
+python -m copytrader add-trader cupsey ADRESA --x jeho_ucet_na_x
+```
+
+Příkaz ověří, že adresa je platná, podívá se na posledních 20 transakcí a upozorní,
+když peněženka sama neobchoduje. Pak tradera připíše do `config.yaml`. Běžící bot
+změnu načte až po restartu. Podrobnější kontrola:
 
 ```bash
 python -m copytrader inspect ADRESA
 ```
+
+### Výběr traderů na Kolscan
+
+[kolscan.io](https://kolscan.io/leaderboard) má žebříček KOL traderů s jejich adresami.
+Bot ho sám nestahuje: podmínky webu výslovně zakazují boty, automatizaci a scraping.
+Vybíráš tedy ručně v prohlížeči (pár minut týdně) a adresu zkopíruješ do `add-trader`.
+
+Na co se dívat:
+- **zisk za 30 dní, ne za den.** Denní žebříček je hlavně štěstí;
+- **úspěšnost (win rate) kolem 40–60 %** s velkými výhrami je běžná. 90 % u stovek
+  obchodů bývá podezřelé (prodej vlastních tokenů, wash trading);
+- **počet obchodů za den.** Při 50+ denně a držení pár sekund je kopírování marné: než
+  bot koupí, trader už prodává. Hodí se ti ti, co drží minuty až hodiny;
+- **velikost nákupů.** Když dává 0,1 SOL, tvůj nákup 0,1 SOL hýbe cenou stejně jako jeho;
+- adresa na Kolscanu nemusí být ta, ze které obchoduje (viz Orangie výš). Vždycky
+  ověř `add-trader`/`inspect`. Pak nech bota běžet papírově a po týdnu se podívej
+  do `status` na skóre – špatné tradery vypni (`enabled: false`).
+
+### Signály z X (Twitteru)
+
+Každé oznámení o nákupu tradera obsahuje zdarma odkaz na živé hledání tokenu na X
+(a na profil tradera, když má v configu `x:`). Stačí kliknout.
+
+Volitelně bot po každém zkopírovaném nákupu sám zjistí, kolik se o tokenu za poslední
+hodinu píše, kolik to má reakcí a kdo s kolika sledujícími o něm píše. Pošle to jako
+oznámení `𝕏 $TICKER: …` a zapíše do `state/x_signals.csv`. Po pár týdnech se dá
+porovnat, jestli tokeny s větším hypem dopadají líp.
+
+- Děje se to až **po** nákupu a na pozadí. Trader nakupuje dřív, než se o tokenu píše,
+  takže čekat na X by kopii jen zdrželo.
+- X API je od roku 2026 placené za použití: [~0,005 $ za přečtený příspěvek](https://docs.x.com/x-api/getting-started/pricing),
+  jedna kontrola s 10 příspěvky tedy ~0,05 $. Při 10 nákupech denně ~15 $ měsíčně.
+- Zapnutí: účet na [console.x.com](https://console.x.com), dobít kredit, vytvořit
+  aplikaci a její Bearer token dát do `.env` jako `X_BEARER_TOKEN`. Bez tokenu se nic
+  neplatí a fungují jen odkazy.
 
 ### Traderi přes FOMO
 
@@ -174,6 +216,7 @@ Až budeš mít aspoň pár týdnů papírových výsledků a budou kladné:
 | `priority_fee_mode` | `dynamic` (výchozí): poplatek odhadne Jupiter podle aktuálního provozu, se stropem `priority_fee_max_lamports`. `jito`: tip validátorům přes Jito, transakce jde i do Jito block engine (rychlejší při návalu). `fixed`: pevný `priority_fee_lamports` |
 | `max_daily_loss_sol` | denní limit ztráty: když realizovaná ztráta za dnešek (místní čas) dosáhne tolika SOL, bot do půlnoci nekupuje. Prodeje kopíruje dál. Počítá jen uzavřené obchody, ne propad otevřených pozic |
 | `trader_max_loss_sol` | když kopie jednoho tradera ztratí tolik SOL, bot ho pozastaví (viz `status` a `unpause`) |
+| `x_max_results`, `x_lookback_min` | kontrola na X po nákupu (jen s `X_BEARER_TOKEN`): kolik příspěvků načíst (10–100) a za kolik minut zpět |
 
 ## Co používají profíci a co z toho bot umí
 
@@ -188,7 +231,8 @@ Až budeš mít aspoň pár týdnů papírových výsledků a budou kladné:
 | koncentrace držitelů (GMGN, Bubblemaps) | ano, `max_top10_holders_pct` (s Helius) |
 | vybrat vklad při 2x, stop loss, max. doba držení | ano, `take_profit_x`, `stop_loss_pct`, `max_hold_hours` |
 | denní limit ztráty, skóre traderů | ano, `max_daily_loss_sol`, `trader_max_loss_sol`, `status` |
-| sociální signály z X | ne: API stojí od ~200 $/měsíc a trader nakoupí dřív, než se o tokenu píše |
+| sociální signály z X | ano: odkaz na hledání v každém oznámení zdarma; s `X_BEARER_TOKEN` po nákupu i počet příspěvků, reakcí a autorů (~0,05 $ za kontrolu) |
+| žebříček traderů (Kolscan, GMGN) | ručně: vybereš na webu, přidáš `add-trader` (Kolscan automatizaci zakazuje) |
 | Geyser/gRPC stream, vlastní node, co-location | ne: stovky $ měsíčně, pro malý kapitál se nevyplatí |
 | bundly/snipe při spuštění tokenu | ne: to není kopírování, jiná (riskantní) hra |
 

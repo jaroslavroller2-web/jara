@@ -39,6 +39,10 @@ stop_loss_pct: 60             # pojistka: při ztrátě 60 % prodat vše (i kdy�
 max_hold_hours: 72            # pozici starší než 72 h prodat (zapomenuté / přesunuté tokeny). 0 = vypnuto
 exit_check_sec: 15            # jak často kontrolovat ceny otevřených pozic
 
+# --- X (Twitter) – jen s X_BEARER_TOKEN v .env, jinak se nic neplatí ---
+x_max_results: 10             # kolik příspěvků načíst při kontrole po nákupu (10–100, ~0.005 $ za příspěvek)
+x_lookback_min: 60            # hledat příspěvky za posledních tolik minut
+
 # --- Papírové obchodování ---
 paper_start_sol: 5.0          # simulovaný počáteční zůstatek
 
@@ -51,6 +55,9 @@ state_dir: state
 #   neobchoduje – FOMO ji jen přikládá k obchodům jiných uživatelů.
 # Kimchi: skutečná peněženka není známá (na fomowalletfinder.com ani kolscan.io není).
 #   Adresa z internetu (Gs5FHw…, zdroj BTCC) sama neobchoduje. Vypnuto.
+#
+# Nový trader:  python -m copytrader add-trader JMENO ADRESA --x JEHO_UCET_NA_X
+# (x: je nepovinné – jen přidá odkaz na jeho profil do oznámení)
 traders:
   - name: orangie
     wallet: 83b2LMf12aLec92kur3duRA8VvUkLaXUtML31aCcZNCM

@@ -3,6 +3,7 @@
     python -m copytrader run              # spustí bota
     python -m copytrader status           # pozice, zisk/ztráta, skóre traderů
     python -m copytrader unpause JMENO    # znovu kopírovat pozastaveného tradera
+    python -m copytrader add-trader JMENO ADRESA [--x UCET]  # přidat tradera (např. z kolscan.io)
     python -m copytrader inspect WALLET   # ukáže poslední obchody peněženky (ověření)
     python -m copytrader stats            # kolik obchodů denně traderi dělají
 """
@@ -16,6 +17,7 @@ from datetime import datetime
 from .bot import CopyBot, short
 from .config import load_config
 from .dexscreener import DexScreener
+from .xsignal import XClient
 from .executor import LiveExecutor, PaperExecutor
 from .jupiter import Jupiter, JupiterError
 from .notify import Notifier
@@ -38,6 +40,7 @@ def cmd_run(args) -> None:
     bot = CopyBot(
         cfg, rpc, executor, state, Notifier(cfg.telegram_token, cfg.telegram_chat_id),
         dex=DexScreener(cfg.dexscreener_url),
+        x=XClient(cfg.x_bearer_token, cfg.x_max_results, cfg.x_lookback_min) if cfg.x_bearer_token else None,
     )
     try:
         bot.run_forever()
@@ -109,6 +112,58 @@ def cmd_unpause(args) -> None:
     print(f"{args.trader} znovu kopíruji, limit ztráty se počítá od teď. Spusť bota.")
 
 
+def cmd_add_trader(args) -> None:
+    """Přidá tradera (např. z kolscan.io – adresu zkopíruješ ručně) do config.yaml."""
+    from pathlib import Path
+
+    import yaml
+    from solders.pubkey import Pubkey
+
+    path = Path(args.config)
+    if not path.exists():
+        raise SystemExit(f"Chybí {path}. Nejdřív: cp config.example.yaml {path}")
+    wallet = args.wallet.strip()
+    try:
+        key = Pubkey.from_string(wallet)
+    except ValueError:
+        raise SystemExit(f"'{wallet}' není platná Solana adresa")
+    if not key.is_on_curve():
+        print("Pozor: tahle adresa je účet programu (pool, token…), ne peněženka tradera.")
+    raw = yaml.safe_load(path.read_text()) or {}
+    traders = raw.get("traders") or []
+    for t in traders:
+        if t.get("wallet", "").strip() == wallet or t.get("name") == args.name:
+            raise SystemExit(f"Už v configu je: {t.get('name')} {t.get('wallet')}")
+
+    rpc = SolanaRpc(args.rpc or raw.get("rpc_url") or "https://solana-rpc.publicnode.com")
+    try:
+        sigs = rpc.signatures_for_address(wallet, limit=20)
+        swaps = sum(
+            1 for s in sigs
+            if s.get("err") is None and (tx := rpc.get_transaction(s["signature"]))
+            and parse_swap(tx, wallet, s["signature"])
+        )
+        print(f"Posledních {len(sigs)} transakcí, z toho {swaps} obchodů s tokeny.")
+    except Exception as exc:  # kontrola je jen orientační – přidat jde i bez ní
+        print(f"Historii peněženky teď nejde ověřit ({exc}).")
+        swaps = None
+    if swaps == 0:
+        print("Pozor: peněženka teď sama neobchoduje (může to být jen „výkladní“ adresa). "
+              "Ověř ji: python -m copytrader inspect " + wallet)
+
+    text = path.read_text()
+    if "traders: []" in text:
+        text = text.replace("traders: []", "traders:")
+    elif "traders:" not in text:
+        text = text.rstrip("\n") + "\ntraders:\n"
+    entry = f"  - name: {args.name}\n    wallet: {wallet}\n    enabled: true\n"
+    if args.x:
+        entry += f"    x: {args.x.lstrip('@')}\n"
+    path.write_text(text.rstrip("\n") + "\n" + entry)
+    yaml.safe_load(path.read_text())  # musí to dál jít načíst
+    print(f"Přidán {args.name}. Když bot běží, restartuj ho.")
+
+
 def cmd_inspect(args) -> None:
     rpc_url = args.rpc
     if not rpc_url:
@@ -160,6 +215,12 @@ def main(argv: list[str] | None = None) -> None:
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("run", help="spustit bota").set_defaults(func=cmd_run)
     sub.add_parser("status", help="pozice a zisk/ztráta").set_defaults(func=cmd_status)
+    ad = sub.add_parser("add-trader", help="přidat tradera (adresu z kolscan.io apod.) do config.yaml")
+    ad.add_argument("name")
+    ad.add_argument("wallet")
+    ad.add_argument("--x", help="jeho účet na X, např. orangie")
+    ad.add_argument("--rpc")
+    ad.set_defaults(func=cmd_add_trader)
     un = sub.add_parser("unpause", help="znovu zapnout pozastaveného tradera (bot musí být zastavený)")
     un.add_argument("trader")
     un.set_defaults(func=cmd_unpause)

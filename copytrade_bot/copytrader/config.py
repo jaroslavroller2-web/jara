@@ -13,6 +13,7 @@ class Trader:
     name: str
     wallet: str
     enabled: bool = True
+    x: str | None = None  # X (Twitter) účet tradera, jen pro odkaz v oznámení
 
 
 @dataclass
@@ -57,6 +58,10 @@ class Config:
     max_hold_hours: float = 72.0  # pozici starší než tolik hodin prodat, 0 = vypnuto
     exit_check_sec: float = 15.0  # jak často kontrolovat ceny otevřených pozic
 
+    # X (Twitter) – kolik se o tokenu píše, kontrola až po nákupu (placené API, ~0.05 $ za kontrolu)
+    x_max_results: int = 10  # kolik příspěvků max načíst (10–100), každý stojí ~0.005 $
+    x_lookback_min: int = 60  # za jak dlouhou dobu zpět hledat
+
     # Papírové obchodování
     paper_start_sol: float = 5.0
 
@@ -68,6 +73,7 @@ class Config:
     telegram_token: str | None = None
     telegram_chat_id: str | None = None
     jupiter_api_key: str | None = None
+    x_bearer_token: str | None = None
 
     @property
     def is_live(self) -> bool:
@@ -96,7 +102,8 @@ def load_config(path: str | Path = "config.yaml") -> Config:
     raw = yaml.safe_load(path.read_text()) or {}
 
     traders = [
-        Trader(name=t["name"], wallet=t["wallet"].strip(), enabled=t.get("enabled", True))
+        Trader(name=t["name"], wallet=t["wallet"].strip(), enabled=t.get("enabled", True),
+               x=(t.get("x") or "").lstrip("@") or None)
         for t in raw.pop("traders", []) or []
     ]
     known = set(Config.__dataclass_fields__)
@@ -110,6 +117,7 @@ def load_config(path: str | Path = "config.yaml") -> Config:
     cfg.telegram_token = os.environ.get("TELEGRAM_BOT_TOKEN") or None
     cfg.telegram_chat_id = os.environ.get("TELEGRAM_CHAT_ID") or None
     cfg.jupiter_api_key = os.environ.get("JUPITER_API_KEY") or None
+    cfg.x_bearer_token = os.environ.get("X_BEARER_TOKEN") or None
 
     if cfg.priority_fee_mode not in ("dynamic", "fixed", "jito"):
         raise SystemExit("priority_fee_mode musí být 'dynamic', 'fixed' nebo 'jito'")
