@@ -76,7 +76,7 @@ class FakeEvent:
 class Loop:
     """run_forever s řízenými hodinami, falešným websocketem a počítáním dotazů a výstupů."""
 
-    def __init__(self, tmp_path, monkeypatch, until, actions=None, delivering=True, **cfg):
+    def __init__(self, tmp_path, monkeypatch, until, actions=None, delivering=True, trades=(), **cfg):
         cfg.setdefault("trader_reconcile_min", 0)
         cfg.setdefault("stall_alert_sec", 0)
         bot, rpc, state, notes, clock = polling_bot(tmp_path, use_websocket=True, **cfg)
@@ -84,6 +84,8 @@ class Loop:
         self.bot, self.notes, self.clock = bot, notes, clock
         self.until, self.actions = until, dict(actions or {})
         self.polls, self.exits, self.reconciles, self.waits = [], [], [], []
+        self.trades = sorted(trades)  # kdy RPC začne vracet obchod tradera (s od startu)
+        self.seen = []  # kdy ho dotaz načetl
         self.watcher = None
         loop = self
 
@@ -106,7 +108,12 @@ class Loop:
         monkeypatch.setattr(botmod.time, "sleep", lambda s: None)
 
         def poll():
-            self.polls.append(round(clock.mono() - 1000.0, 3))
+            t = round(clock.mono() - 1000.0, 3)
+            self.polls.append(t)
+            while self.trades and self.trades[0] <= t:
+                self.trades.pop(0)
+                self.seen.append(t)
+                bot.tx_processed += 1
             return (1, 0)
 
         monkeypatch.setattr(bot, "poll_once", poll)
@@ -118,6 +125,8 @@ class Loop:
             return False
         self.waits.append(timeout)
         assert timeout is not None and timeout >= 0
+        if event.flag:  # jako threading.Event: už nastavené = vrátit hned
+            return True
         self.clock.run(timeout)
         t = self.clock.mono() - 1000.0
         for at in sorted(self.actions):
@@ -144,9 +153,55 @@ def test_websocket_wakeup_polls_immediately(tmp_path, monkeypatch):
         loop.clock.run(1)  # zpráva o obchodu 1 s po kontrole cen
         loop.watcher.wake.set()
 
-    loop = Loop(tmp_path, monkeypatch, until=60, actions={30: notify}).run()
+    loop = Loop(tmp_path, monkeypatch, until=60, actions={30: notify}, trades=[31]).run()
     assert 31 in loop.polls  # hned po probuzení, ne až v 40
-    assert loop.polls == [0, 20, 31, 51]  # a další záloha zase za 20 s od posledního dotazu
+    assert loop.seen == [31]
+    assert loop.polls == [0, 20, 31, 51]  # obchod načtený -> další záloha zase za 20 s
+
+
+def test_websocket_wakeup_keeps_fast_polling_until_rpc_has_the_trade(tmp_path, monkeypatch):
+    """Websocket ohlásí obchod dřív, než ho getSignaturesForAddress vrátí (zpoždění indexu RPC):
+    dotaz hned po probuzení nic nenajde -> dál po poll_interval_sec, ne až za 20 s."""
+    def notify(loop):
+        loop.clock.run(1)
+        loop.watcher.wake.set()
+
+    loop = Loop(tmp_path, monkeypatch, until=60, actions={30: notify}, trades=[32]).run()
+    assert loop.seen == [33]  # 2 s po zprávě, ne 20 s
+    assert loop.polls == [0, 20, 31, 33, 53]  # po načtení zase jen záloha
+
+
+def test_websocket_wakeup_fast_polling_ends_after_window(tmp_path, monkeypatch):
+    """Probuzení bez nové transakce (třeba znovupřipojení): rychle jen WS_WAKE_FAST_SEC."""
+    def notify(loop):
+        loop.clock.run(1)
+        loop.watcher.wake.set()
+
+    loop = Loop(tmp_path, monkeypatch, until=70, actions={30: notify}).run()
+    assert botmod.WS_WAKE_FAST_SEC == 10
+    assert loop.polls == [0, 20, 31, 33, 35, 37, 39, 59]
+    assert loop.bot.poll_interval() == 20
+
+
+def test_wake_set_between_check_and_clear_is_not_lost(tmp_path, monkeypatch):
+    """Vlákno websocketu nastaví wake hned po wake.is_set() (ještě před clear) – probuzení se
+    nesmí smazat, dotaz musí proběhnout hned, ne až v další záloze."""
+    fired = []
+    orig_is_set = FakeEvent.is_set
+
+    def is_set(self):
+        r = orig_is_set(self)
+        t = loop.clock.mono() - 1000.0
+        if loop.watcher is not None and self is loop.watcher.wake and t >= 30 and not fired:
+            fired.append(t)
+            self.flag = True  # zpráva z websocketu přesně mezi is_set() a clear()
+        return r
+
+    loop = Loop(tmp_path, monkeypatch, until=45, trades=[30])
+    monkeypatch.setattr(FakeEvent, "is_set", is_set)
+    loop.run()
+    assert fired == [30]
+    assert loop.polls == [0, 20, 30]  # v 30, ne až ve 40
 
 
 def test_websocket_drop_returns_to_fast_polling(tmp_path, monkeypatch):

@@ -41,6 +41,9 @@ PING_STALE_SEC = 300  # bez stall_alert_sec: smyčka tolik s bez postupu = nepin
 UPTIME_FLUSH_SEC = 600  # jak často zapsat state/uptime.json
 DUPLICATE_WINDOW_SEC = 24 * 3600  # dvojitý nákup hlídat i u pozic uzavřených za tolik s
 WATCHDOG_PING_SEC = 1.0  # systemd watchdog nejvýš jednou za sekundu
+# Po probuzení websocketem se ptát po poll_interval_sec ještě tolik s (nebo než dotaz najde novou
+# transakci): HTTP RPC může obchod vrátit o chvíli později, než ho websocket ohlásil.
+WS_WAKE_FAST_SEC = 10.0
 
 
 def short(mint: str) -> str:
@@ -131,6 +134,7 @@ class CopyBot:
         self.trader_sells_copied = 0
         self.http_get = None  # pro testy: náhrada requests.get u pingu na healthcheck
         self.watcher: TradeWatcher | None = None  # websocket (run_forever)
+        self.fast_until: float | None = None  # monotónní čas: do té doby rychlé dotazování po probuzení
         self._budget_logged_day = ""  # den, kdy log už hlásil překročení rpc_daily_budget
         usage = self.rpc_usage
         if usage is not None:  # dnešní počet RPC dotazů pokračuje i po restartu
@@ -156,6 +160,8 @@ class CopyBot:
         ohlásí hned on a dotaz je jen záloha – stačí jednou za ws_poll_interval_sec (šetří
         kvótu RPC). Když websocket vypadne, hned zpátky na poll_interval_sec."""
         cfg = self.cfg
+        if self.fast_until is not None and self.mono() < self.fast_until:
+            return cfg.poll_interval_sec  # websocket právě ohlásil obchod, RPC ho ještě nemusí vracet
         if cfg.ws_poll_interval_sec > 0 and self.ws_delivering():
             return max(cfg.poll_interval_sec, cfg.ws_poll_interval_sec)
         return cfg.poll_interval_sec
@@ -1606,7 +1612,9 @@ class CopyBot:
             while not self.stop.is_set():
                 started = time.monotonic()
                 woken = wake.is_set()  # websocket ohlásil obchod (nebo se znovu připojil)
-                wake.clear()
+                if woken:  # mazat jen viděné probuzení – set() z vlákna websocketu mezitím se neztratí
+                    wake.clear()
+                    self.fast_until = self.mono() + WS_WAKE_FAST_SEC
                 self._beat("smyčka")
                 counts = (self.tx_processed, self.trader_sells_copied, self.skipped_old)
                 self.apply_requests()
@@ -1615,7 +1623,10 @@ class CopyBot:
                 if (woken or since_poll is None or since_poll < 0 or since_poll >= self.poll_interval()
                         or self._pending_gap is not None):
                     last_poll = self.mono()
+                    seen = self.tx_processed
                     ok, failed = self.poll_once() or (0, 0)
+                    if self.tx_processed > seen:
+                        self.fast_until = None  # ohlášený obchod je načtený, zase stačí záloha
                     self._after_poll(ok, failed)
                 gap = self.take_gap()  # spánek / zaseknutí (i během sledování)
                 if gap is not None:
