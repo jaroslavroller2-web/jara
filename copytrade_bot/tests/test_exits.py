@@ -417,3 +417,150 @@ def test_run_loop_reconciles(tmp_path, monkeypatch):
     monkeypatch.setattr(botmod.time, "sleep", lambda s: None)
     bot.run_forever()
     assert calls == [1]
+
+
+# --- opravy z revize: kontrola zůstatku ----------------------------------------
+
+def test_failed_partial_reconcile_sell_is_retried(tmp_path):
+    """Částečný prodej po kontrole zůstatku selže: další kontrola ho zopakuje (bez nového
+    hlášení a bez dalšího „zmešk.“) a hláška neslibuje nic, co se nestane."""
+    bot, rpc, state, jup, notes = setup(tmp_path)
+    pos = copy_buy(bot, rpc, state)
+    before = pos.token_raw
+    later(bot)
+    rpc.balances[MINT] = TOKENS // 2  # prodal polovinu jinde
+    jup.down = True
+    assert bot.reconcile_trader(bot.traders[0]) == 1
+    pos = state.positions[MINT]
+    assert pos.token_raw == before
+    assert pos.trader_token_raw == TOKENS  # základ se neposunul – prodej neproběhl
+    assert any("se nepovedl" in m and "další kontrole zůstatku" in m for m in notes.messages)
+    assert not any("Vlastní výstup" in m for m in notes.messages)
+    jup.down = False
+    later(bot, 300 + 3600)
+    bot.check_exits()
+    bot.reconcile_trader(bot.traders[0])
+    pos = state.positions[MINT]
+    assert pos.token_raw == before - before // 2
+    assert pos.trader_token_raw == TOKENS // 2
+    assert state.trader_stats["orangie"].missed_exits == 1  # opakovaný pokus se nepočítá znovu
+    assert sum("už drží jen" in m for m in notes.messages) == 1
+
+
+def test_failed_partial_reconcile_sell_lets_real_sell_through(tmp_path):
+    """Když prodej po kontrole selže, skutečný prodej tradera, který dorazí později, se kopíruje."""
+    bot, rpc, state, jup, _ = setup(tmp_path)
+    pos = copy_buy(bot, rpc, state)
+    before = pos.token_raw
+    later(bot)
+    rpc.balances[MINT] = TOKENS // 2
+    jup.down = True
+    bot.reconcile_trader(bot.traders[0])
+    jup.down = False
+    rpc.add(sell_tx(TOKENS, TOKENS // 2, 1.0, sig="s_late", block_time=NOW + 290))
+    bot.poll_once()
+    pos = state.positions[MINT]
+    assert pos.token_raw == before - before // 2
+    assert pos.trader_token_raw == TOKENS // 2
+    assert pos.reconcile_retry_balance is None
+    later(bot, 600)
+    assert bot.reconcile_trader(bot.traders[0]) == 0  # už prodáno, podruhé ne
+    assert state.positions[MINT].token_raw == before - before // 2
+
+
+def test_partial_reconcile_unexpected_error_keeps_baseline(tmp_path):
+    bot, rpc, state, _, notes = setup(tmp_path)
+    pos = copy_buy(bot, rpc, state)
+    before = pos.token_raw
+    later(bot)
+    rpc.balances[MINT] = TOKENS // 2
+
+    def broken_sell(pos, amount, signal):
+        raise RpcError("HTTP 500")
+    real_sell, bot.executor.sell = bot.executor.sell, broken_sell
+    assert bot.reconcile_trader(bot.traders[0]) == 1
+    assert state.positions[MINT].trader_token_raw == TOKENS
+    assert any("se nepovedl" in m for m in notes.messages)
+    bot.executor.sell = real_sell
+    later(bot, 300 + 3600)
+    bot.reconcile_trader(bot.traders[0])
+    assert state.positions[MINT].token_raw == before - before // 2
+
+
+def test_page_cap_on_public_rpc_asks_for_manual_check(tmp_path, monkeypatch):
+    monkeypatch.setattr(botmod, "SIGNATURE_PAGE", 25)
+    bot, rpc, state, _, notes = setup(tmp_path, catchup_max_pages=2)
+    copy_buy(bot, rpc, state)
+    later(bot)
+    for i in range(60):
+        rpc.add(noise_tx(f"n{i:02d}", block_time=NOW + 300))
+    rpc.balance_error = RpcError("getTokenAccountsByOwner selhalo: HTTP 403", unsupported=True)
+    bot.poll_once()
+    assert MINT in state.positions
+    assert any("zkontroluj ručně" in m and "Helius" in m and "Meme…pump" in m for m in notes.messages)
+
+
+def test_page_cap_with_reconcile_off_does_not_promise_check(tmp_path, monkeypatch):
+    monkeypatch.setattr(botmod, "SIGNATURE_PAGE", 25)
+    bot, rpc, state, _, notes = setup(tmp_path, catchup_max_pages=2, trader_reconcile_min=0)
+    copy_buy(bot, rpc, state)
+    later(bot)
+    for i in range(60):
+        rpc.add(noise_tx(f"n{i:02d}", block_time=NOW + 300))
+    bot.poll_once()
+    assert rpc.balance_calls == 0
+    msg = next(m for m in notes.messages if "nedohledány" in m)
+    assert "Kontroluji" not in msg
+    assert "zkontroluj ručně" in msg and "trader_reconcile_min" in msg
+
+
+def test_late_add_on_buy_and_sell_after_reconcile_are_not_sold_again(tmp_path):
+    """Přikoupení i prodej proběhly před kontrolou zůstatku, v historii se objevily až po ní:
+    zůstatek z kontroly je už obsahuje – nic dalšího neprodat."""
+    bot, rpc, state, _, _ = setup(tmp_path)
+    pos = copy_buy(bot, rpc, state)
+    before = pos.token_raw
+    later(bot)
+    rpc.balances[MINT] = TOKENS // 2  # +T, pak -1.5T: drží 0.5T
+    bot.reconcile_trader(bot.traders[0])
+    assert state.positions[MINT].token_raw == before - before // 2
+    rpc.add(buy_tx(2.0, TOKENS, sig="b_late", pre_tokens=TOKENS, block_time=NOW + 280))
+    rpc.add(sell_tx(2 * TOKENS, TOKENS * 3 // 2, 1.0, sig="s_late", block_time=NOW + 285))
+    bot.poll_once()
+    pos = state.positions[MINT]
+    assert pos.token_raw == before - before // 2
+    assert pos.trader_token_raw == TOKENS // 2
+    assert "s_late" in pos.trader_sell_sigs
+    # nový prodej po kontrole se kopíruje normálně
+    later(bot, 400)
+    rpc.add(sell_tx(TOKENS // 2, TOKENS // 2, 1.0, sig="s_new", block_time=NOW + 390))
+    bot.poll_once()
+    assert MINT not in state.positions
+
+
+def test_sell_after_reconcile_is_copied_even_above_reconciled_level(tmp_path):
+    """Dedupe podle času, ne podle úrovně zůstatku: nový prodej po kontrole se kopíruje, i když
+    trader mezitím (bez viditelného obchodu) tokeny dostal a skončí výš než při kontrole."""
+    bot, rpc, state, _, _ = setup(tmp_path)
+    pos = copy_buy(bot, rpc, state)
+    before = pos.token_raw
+    later(bot)
+    rpc.balances[MINT] = TOKENS // 2
+    bot.reconcile_trader(bot.traders[0])
+    left = state.positions[MINT].token_raw
+    assert left == before - before // 2
+    later(bot, 400)
+    rpc.add(sell_tx(2 * TOKENS, TOKENS, 1.0, sig="s_new", block_time=NOW + 390))  # 2T -> T, 50 %
+    bot.poll_once()
+    assert state.positions[MINT].token_raw == left - left // 2
+
+
+def test_old_state_with_reconciled_balance_still_dedupes(tmp_path):
+    """state.json ze starší verze (reconciled_balance bez času) – dedupe podle úrovně zůstává."""
+    bot, rpc, state, _, _ = setup(tmp_path)
+    pos = copy_buy(bot, rpc, state)
+    pos.trader_token_raw, pos.reconciled_balance = TOKENS // 2, TOKENS // 2
+    left = pos.token_raw
+    rpc.add(sell_tx(TOKENS, TOKENS // 2, 1.0, sig="s_late"))
+    bot.poll_once()
+    assert state.positions[MINT].token_raw == left

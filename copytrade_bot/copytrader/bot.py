@@ -27,6 +27,9 @@ SIGNATURE_PAGE = 100  # getSignaturesForAddress: 100 podpisů stojí stejně jak
 RECONCILE_MIN_AGE_SEC = 120  # zůstatek tradera kontrolovat až u pozice starší než tohle
 RECONCILE_EXIT_PCT = 10  # trader drží nejvýš tolik % = odešel celý
 RECONCILE_DROP_PCT = 25  # zůstatek klesl aspoň o tolik % = prodat stejný podíl
+# Obchod tradera s blockTime nejvýš o tolik po kontrole zůstatku se bere jako už v ní započtený
+# (rozdíl hodin chainu a počítače). Prodej, který tím přehlédneme, zachytí další kontrola.
+RECONCILE_CLOCK_SLACK_SEC = 15
 MIN_POLL_GAP_SEC = 0.5  # i při záplavě zpráv z websocketu se ptát nejvýš 2x za sekundu
 
 
@@ -176,11 +179,18 @@ class CopyBot:
             log.warning("%s: po výpadku víc než %d nových transakcí, nejstarší nedohledány "
                         "(nic od něj nedržíme)", trader.name, limit)
             return False
-        self.notifier.send(
-            f"⚠️ {trader.name}: po výpadku víc než {limit} nových transakcí, nejstarší nedohledány. "
-            f"Kontroluji, jestli ještě drží naše tokeny: {', '.join(short(m) for m in held)}"
-        )
-        self.reconcile_trader(trader, poll=False)
+        head = f"⚠️ {trader.name}: po výpadku víc než {limit} nových transakcí, nejstarší nedohledány."
+        reason = self._reconcile_unavailable()
+        if reason:  # kontrolu zůstatku nejde udělat – neslibovat ji, ať pozici zkontroluje sám
+            self.notifier.send(f"{head} Jestli ještě drží naše tokeny, ověřit nejde ({reason}) – "
+                               f"zkontroluj ručně: {', '.join(short(m) for m in held)}")
+            return True
+        self.notifier.send(f"{head} Kontroluji, jestli ještě drží naše tokeny: "
+                           f"{', '.join(short(m) for m in held)}")
+        _, reason, unchecked = self._reconcile(trader, poll=False)
+        if unchecked:
+            self.notifier.send(f"⚠️ {trader.name}: zůstatek tradera nejde ověřit ({reason}) – "
+                               f"zkontroluj ručně: {', '.join(short(m) for m in unchecked)}")
         return True
 
     def _handle_tx(self, trader: Trader, tx: dict, sig: str, held: set[str]) -> None:
@@ -199,8 +209,9 @@ class CopyBot:
             ))
         for mint, (pre, post, _) in token_balance_changes(tx, trader.wallet, held).items():
             pos = self.state.positions.get(mint)
-            if post > pre and pos is not None and pos.trader == trader.name:  # přikoupil jinak než za SOL/USDC
-                pos.trader_token_raw, pos.reconciled_balance = post, None
+            if (post > pre and pos is not None and pos.trader == trader.name  # přikoupil jinak než za SOL/USDC
+                    and not self._before_reconcile(pos, tx.get("blockTime"))):
+                pos.trader_token_raw, pos.reconciled_balance, pos.reconcile_retry_balance = post, None, None
                 self.state.save()
 
     def handle(self, trader: Trader, signal: SwapSignal) -> None:
@@ -297,8 +308,9 @@ class CopyBot:
         if signal.trader_balance_after is None:
             return
         pos = self.state.positions.get(signal.mint)
-        if pos is not None and pos.trader == trader.name:
+        if pos is not None and pos.trader == trader.name and not self._before_reconcile(pos, signal.block_time):
             pos.trader_token_raw, pos.reconciled_balance = signal.trader_balance_after, None
+            pos.reconcile_retry_balance = None
         for info in self.state.pending_buys.values():
             if info.get("mint") == signal.mint and info.get("trader") == trader.name:
                 info["trader_balance_after"] = signal.trader_balance_after
@@ -412,14 +424,13 @@ class CopyBot:
                                  or signal.signature in pos.trader_sell_sigs):
             log.info("Prodej tradera %s už je zpracovaný (po restartu) – nekopíruji podruhé", signal.signature[:12])
             return
-        if (pos.reconciled_balance is not None and signal.trader_balance_after is not None
-                and signal.trader_balance_after >= pos.reconciled_balance):
+        if self._covered_by_reconcile(pos, signal):
             # Tenhle pokles už prodala kontrola zůstatku (prodej se jen později objevil v historii).
             pos.remember_trader_sell(signal.signature)
             log.info("Prodej tradera %s už prodala kontrola zůstatku – nekopíruji podruhé", signal.signature[:12])
             return
         if signal.trader_balance_after is not None:
-            pos.trader_token_raw = signal.trader_balance_after
+            pos.trader_token_raw, pos.reconcile_retry_balance = signal.trader_balance_after, None
         pct = signal.sell_fraction * 100
         if signal.outflow:
             self.notifier.send(f"🔴 {trader.name} poslal {pct:.0f} % {short(signal.mint)} pryč bez prodeje "
@@ -713,11 +724,23 @@ class CopyBot:
         Volá se každých trader_reconcile_min minut a hned po výpadku (víc transakcí, než se
         dalo dočíst). Potřebuje getTokenAccountsByOwner – veřejné RPC ho odmítá, pak se kontrola
         na hodinu vypne (funguje s Helius). Pozice s nepotvrzeným prodejem nebo už prodávané
-        (exit_requested) a pozice mladší než 2 min přeskočí. poll=True: nejdřív načíst nové transakce tradera, ať se prodej, který už v historii je,
-        nezapočítá dvakrát."""
-        cfg = self.cfg
-        if cfg.trader_reconcile_min <= 0 or self.now() < self._reconcile_off_until:
-            return 0
+        (exit_requested) a pozice mladší než 2 min přeskočí. poll=True: nejdřív načíst nové
+        transakce tradera, ať se prodej, který už v historii je, nezapočítá dvakrát."""
+        return self._reconcile(trader, poll)[0]
+
+    def _reconcile_unavailable(self) -> str:
+        """Proč kontrola zůstatku tradera teď neběží ("" = běží)."""
+        if self.cfg.trader_reconcile_min <= 0:
+            return "kontrola zůstatku je vypnutá, trader_reconcile_min: 0"
+        if self.now() < self._reconcile_off_until:
+            return "potřebuje Helius RPC – veřejné RPC zůstatek tradera nezjistí"
+        return ""
+
+    def _reconcile(self, trader: Trader, poll: bool = True) -> tuple[int, str, list[str]]:
+        """reconcile_trader, navíc vrací, které tokeny ověřit nešlo a proč (po výpadku se to hlásí)."""
+        reason = self._reconcile_unavailable()
+        if reason:
+            return 0, reason, []
 
         def candidates() -> list[Position]:
             return [p for p in self.state.positions.values()
@@ -725,11 +748,12 @@ class CopyBot:
                     and self.now() - p.opened_at >= RECONCILE_MIN_AGE_SEC]
 
         if not candidates():
-            return 0
+            return 0, "", []
         if poll and self._poll_trader(trader):
-            return 0  # po výpadku už kontrolu udělal _poll_trader
-        acted = 0
-        for pos in candidates():
+            return 0, "", []  # po výpadku už kontrolu udělal _poll_trader
+        acted, unchecked, reason = 0, [], ""
+        todo = candidates()
+        for i, pos in enumerate(todo):
             if self.stop.is_set():
                 break
             try:
@@ -741,16 +765,42 @@ class CopyBot:
                         self._reconcile_warned = True
                         log.warning("Kontrola zůstatku tradera potřebuje Helius RPC (veřejné RPC "
                                     "getTokenAccountsByOwner odmítá) – zkusím to znovu za hodinu")
-                    return acted
+                    unchecked += [p.mint for p in todo[i:]]
+                    return acted, self._reconcile_unavailable(), unchecked
                 log.warning("Zůstatek %s u %s teď nejde zjistit: %s", short(pos.mint), trader.name, exc)
+                unchecked.append(pos.mint)
+                reason = reason or f"RPC teď neodpovídá: {exc}"
                 continue
             except Exception as exc:  # nečekaný tvar odpovědi
                 log.warning("Zůstatek %s u %s nejde přečíst: %s", short(pos.mint), trader.name, exc)
+                unchecked.append(pos.mint)
+                reason = reason or f"nečekaná odpověď RPC: {exc}"
                 continue
             if self._reconcile_position(trader, pos, int(balance)):
                 acted += 1
             self.state.save()
-        return acted
+        return acted, reason, unchecked
+
+    def _before_reconcile(self, pos: Position, block_time: float | None) -> bool:
+        """Obchod tradera proběhl ještě před kontrolou zůstatku, která z pozice prodávala –
+        její zůstatek ho už obsahuje (jen se později objevil v historii)."""
+        return (pos.reconciled_at is not None and bool(block_time)
+                and block_time <= pos.reconciled_at + RECONCILE_CLOCK_SLACK_SEC)
+
+    def _covered_by_reconcile(self, pos: Position, signal: SwapSignal) -> bool:
+        """Prodej tradera, který už prodala kontrola zůstatku: proběhl před ní a skončil na
+        zůstatku, který viděla, nebo vyšším. Pozdější prodej je nový, i když skončí výš (trader
+        mezitím tokeny dostal); prodej pod tu úroveň v ní započtený být nemohl. Bez času (obchod
+        bez blockTime, pozice ze starší verze bota) rozhoduje jen úroveň zůstatku."""
+        if (pos.reconciled_balance is None or signal.trader_balance_after is None
+                or signal.trader_balance_after < pos.reconciled_balance):
+            return False
+        return pos.reconciled_at is None or not signal.block_time or self._before_reconcile(pos, signal.block_time)
+
+    def _mark_reconciled(self, pos: Position, balance: int) -> None:
+        """Kontrola zůstatku prodala (nebo prodej odeslala): nový základ a dedupe pozdních prodejů."""
+        pos.trader_token_raw, pos.reconciled_balance = balance, balance
+        pos.reconciled_at, pos.reconcile_retry_balance = self.now(), None
 
     def _reconcile_position(self, trader: Trader, pos: Position, balance: int) -> bool:
         known = pos.trader_token_raw
@@ -761,7 +811,7 @@ class CopyBot:
             fraction = 1.0  # nedrží nic – od nás koupený token prodal/přesunul celý
         elif balance >= known:
             if balance > known:  # přikoupil (obchod, který jsme nepoznali) – nový základ
-                pos.trader_token_raw, pos.reconciled_balance = balance, None
+                pos.trader_token_raw, pos.reconciled_balance, pos.reconcile_retry_balance = balance, None, None
             return False
         else:
             fraction = 1 - balance / known
@@ -770,28 +820,39 @@ class CopyBot:
             return False  # malý pokles – počká na jeho prodej, nebo se sečte s dalším
         if full:
             fraction = 1.0
-        pos.trader_token_raw = balance
-        self.state.score(trader.name).missed_exits += 1
+        # Opakovaný pokus o prodej, který minule selhal (zůstatek od té doby neklesl dál).
+        retry = pos.reconcile_retry_balance is not None and balance >= pos.reconcile_retry_balance
+        if retry and self.now() < pos.next_exit_try:
+            return False  # po chybě počkat (prodleva jako u vlastních výstupů)
         held_pct = 0 if known is None else balance / known * 100
-        log.warning("missed_exit: %s %s drží %.0f %% (bylo %s, je %d)", trader.name, pos.mint, held_pct,
-                    known, balance)
+        if retry:
+            log.info("%s: opakuji prodej %.0f %% po kontrole zůstatku %s", short(pos.mint), fraction * 100,
+                     trader.name)
+        else:
+            self.state.score(trader.name).missed_exits += 1
+            log.warning("missed_exit: %s %s drží %.0f %% (bylo %s, je %d)", trader.name, pos.mint, held_pct,
+                        known, balance)
         if not self.cfg.sell_on_leader_exit:
+            pos.trader_token_raw, pos.reconcile_retry_balance = balance, None
             self.notifier.send(
                 f"❗ {trader.name} už drží jen {held_pct:.0f} % {short(pos.mint)}, ale prodej jsem neviděl "
                 "(prodej jinde, přesun, nebo jsem byl offline). Neprodávám (sell_on_leader_exit: false) – "
                 "zkontroluj pozici sám."
             )
             return True
-        self.notifier.send(
-            f"❗ {trader.name} už drží jen {held_pct:.0f} % {short(pos.mint)}, ale prodej jsem neviděl "
-            "(prodej jinde, přesun, nebo jsem byl offline) – prodávám stejný podíl."
-        )
-        pos.reconciled_balance = balance  # jeho prodeje do této úrovně, které dorazí později, už neprodávat
+        if not retry:
+            self.notifier.send(
+                f"❗ {trader.name} už drží jen {held_pct:.0f} % {short(pos.mint)}, ale prodej jsem neviděl "
+                "(prodej jinde, přesun, nebo jsem byl offline) – prodávám stejný podíl."
+            )
         if not pos.trader_sold:
             pos.trader_sold, pos.dump_check_pending = True, True
             pos.trader_sold_at = self.now()
-        if full:
-            pos.exit_requested = True  # kdyby prodej selhal, check_exits ho zkusí znovu
+        if full:  # celý odchod: kdyby prodej selhal, check_exits ho zkusí znovu (exit_requested)
+            self._mark_reconciled(pos, balance)
+            pos.exit_requested = True
+        else:  # část: základ se posune až po prodeji, jinak by se neúspěšný prodej už nezopakoval
+            pos.reconcile_retry_balance = balance
         self.state.save()
         try:
             if full:
@@ -801,13 +862,30 @@ class CopyBot:
                 pnl = self.sell_position(pos, int(pos.token_raw * fraction), False, None,
                                          f"{fraction * 100:.0f}% pozice – trader drží méně (prodej jsme nezachytili)",
                                          fraction=fraction)
-            if pnl is None and pos.dump_check_pending:  # nebylo co prodat – vyhodnotit hned
-                pos.dump_check_pending = False
-                self.check_quick_dump(trader.name, pos, pos.trader_sold_at or self.now(), None)
-        except PendingTx as exc:
+        except PendingTx as exc:  # odešlo – o výsledku rozhodne check_exits
             log.info("%s: %s", short(pos.mint), exc)
-        except SkipTrade as exc:
-            self._exit_failed(pos, exc)
+            if not full:
+                self._mark_reconciled(pos, balance)
+            return True
+        except Exception as exc:
+            if not isinstance(exc, SkipTrade):
+                log.error("Prodej %s po kontrole zůstatku selhal: %s", short(pos.mint), exc)
+            if full:
+                self._exit_failed(pos, exc, notify=isinstance(exc, SkipTrade))
+            else:
+                self._exit_failed(pos, exc, notify=False)
+                if not retry:
+                    self.notifier.send(
+                        f"⚠️ Prodej {fraction * 100:.0f} % {short(pos.mint)} po kontrole zůstatku se nepovedl: "
+                        f"{exc}. Zkusím to znovu při další kontrole zůstatku tradera "
+                        f"(nejdřív za {max(self.cfg.trader_reconcile_min, (pos.next_exit_try - self.now()) / 60):g} min)."
+                    )
+            return True
+        if not full:
+            self._mark_reconciled(pos, balance)
+        if pnl is None and pos.dump_check_pending:  # nebylo co prodat – vyhodnotit hned
+            pos.dump_check_pending = False
+            self.check_quick_dump(trader.name, pos, pos.trader_sold_at or self.now(), None)
         return True
 
     # --- riziko: rug check, denní limit, skóre traderů --------------------

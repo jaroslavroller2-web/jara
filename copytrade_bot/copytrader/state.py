@@ -61,6 +61,12 @@ class Position:
     # Zůstatek tradera, podle kterého kontrola zůstatku už prodala: jeho prodeje, které dorazí
     # později a skončí na stejném nebo vyšším zůstatku, jsou už zpracované (neprodat dvakrát).
     reconciled_balance: int | None = None
+    # Kdy kontrola zůstatku naposledy prodala: obchody tradera z doby před ní už zůstatek
+    # obsahuje (jen se později objevily v historii) – neprodávat je ani neměnit podle nich základ.
+    reconciled_at: float | None = None
+    # Prodej po kontrole zůstatku (část pozice) selhal u tohoto zůstatku tradera: další kontrola
+    # ho zopakuje, ale znovu nehlásí ani nepočítá jako zmeškaný odchod.
+    reconcile_retry_balance: int | None = None
 
     def remember_trader_sell(self, sig: str) -> None:
         if sig and sig not in self.trader_sell_sigs:
