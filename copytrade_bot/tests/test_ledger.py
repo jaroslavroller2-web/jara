@@ -340,15 +340,19 @@ def test_bankroll_warning_when_live_bankroll_differs(tmp_path):
     bot.cfg = load_config(write_cfg(tmp_path, "live_bankroll_sol: 2\n"))  # papír výchozí 1 SOL
     notes = bot.startup_notices()
     assert ("⚠️ Papír běží na 1 SOL, naživo plánuješ 2 SOL – velikosti nákupů a poměr poplatků "
-            "nebudou srovnatelné.") in notes
+            "nebudou srovnatelné. Doporučeno: paper_start_sol stejně jako live_bankroll_sol.") in notes
 
 
-def test_bankroll_warning_not_duplicated_with_risky_paper_start(tmp_path):
+def test_bankroll_warning_is_sent_for_explicit_paper_start(tmp_path):
+    """Konfigurace majitele: paper_start_sol: 5.0, live_bankroll_sol výchozí 1 – přijde přesně
+    zpráva z README, ne jen položka schovaná v „odvážnějším nastavení“, a jen jednou."""
     bot, *_ = make_bot(tmp_path)
-    bot.cfg = load_config(write_cfg(tmp_path, "paper_start_sol: 5.0\n"))
+    bot.cfg = load_config(write_cfg(tmp_path, "paper_start_sol: 5.0\nmax_open_positions: 10\n"))
     notes = bot.startup_notices()
-    assert len(notes) == 1 and "paper_start_sol 5 (doporučeno 1 = live_bankroll_sol" in notes[0]
-    assert bankroll_warning(bot.cfg).startswith("⚠️ Papír běží na 5 SOL")
+    assert len(notes) == 2
+    assert notes[0].startswith("⚠️ Tvoje nastavení je odvážnější") and "paper_start_sol" not in notes[0]
+    assert notes[1].startswith("⚠️ Papír běží na 5 SOL, naživo plánuješ 1 SOL – ")
+    assert sum("paper_start_sol" in n or "Papír běží" in n for n in notes) == 1
 
 
 def test_no_bankroll_warning_when_equal_or_live(tmp_path):
@@ -356,3 +360,131 @@ def test_no_bankroll_warning_when_equal_or_live(tmp_path):
     assert bankroll_warning(Config(paper_start_sol=5, traders=[Trader("a", WALLET)])) == ""  # bez souboru
     cfg = Config(mode="live", paper_start_sol=5, explicit_keys=frozenset({"paper_start_sol"}))
     assert bankroll_warning(cfg) == ""
+
+
+# --- opravy po review: deník a papír -----------------------------------------
+
+def test_failed_partial_copy_sell_is_retried_by_check_exits(tmp_path):
+    """Trader prodá 50 %, náš papírový prodej selže (cena za 3 s -40 %): podíl tradera se
+    nesmí ztratit – check_exits ho prodá s reason retry."""
+    bot, rpc, state, jup, notes = make_bot(tmp_path, paper_fill_delay_sec=3, paper_tx_cost_sol=0.002)
+    bot.executor.sleep = lambda s: None
+    rpc.add(buy_tx(2.0, 5_000_000_000, sig="b1"))
+    bot.poll_once()
+    bought = state.positions[MINT].token_raw
+    bot.executor.sleep = lambda s: setattr(jup, "price", jup.price * 0.6)
+    rpc.add(sell_tx(5_000_000_000, 2_500_000_000, 1.0, sig="s1"))  # trader prodá polovinu
+    bot.poll_once()
+    pos = state.positions[MINT]
+    assert pos.token_raw == bought and pos.retry_sell_fraction == pytest.approx(0.5)
+    assert not pos.exit_requested
+    assert any("zkusím znovu" in m for m in notes.messages)
+    bot.executor.sleep = lambda s: None
+    bot.check_exits()
+    assert state.positions[MINT].token_raw == bought - bought // 2
+    assert state.positions[MINT].retry_sell_fraction == 0
+    assert [r["reason"] for r in rows(tmp_path)] == ["copy", "failed_swap", "retry"]
+    bot.check_exits()  # podruhé už nic
+    assert state.positions[MINT].token_raw == bought - bought // 2
+
+
+def test_pending_partial_retry_combines_with_next_trader_sell(tmp_path):
+    bot, rpc, state, jup, _ = make_bot(tmp_path, paper_fill_delay_sec=3, paper_tx_cost_sol=0.002)
+    bot.executor.sleep = lambda s: None
+    rpc.add(buy_tx(2.0, 5_000_000_000, sig="b1"))
+    bot.poll_once()
+    bought = state.positions[MINT].token_raw
+    bot.executor.sleep = lambda s: setattr(jup, "price", jup.price * 0.6)
+    rpc.add(sell_tx(5_000_000_000, 2_500_000_000, 1.0, sig="s1"))  # 50 % – selže
+    bot.poll_once()
+    bot.executor.sleep = lambda s: None
+    rpc.add(sell_tx(2_500_000_000, 1_250_000_000, 0.3, sig="s2"))  # dalších 50 % zbytku
+    bot.poll_once()
+    pos = state.positions[MINT]
+    assert pos.token_raw == bought - int(bought * 0.75) and pos.retry_sell_fraction == 0
+
+
+def test_old_state_without_retry_fraction_loads(tmp_path):
+    (tmp_path / "state.json").write_text(json.dumps({"positions": {MINT: {
+        "mint": MINT, "trader": "orangie", "token_raw": 5, "decimals": 6, "cost_sol": 0.1, "opened_at": 1.0}}}))
+    assert State.load(tmp_path, 1.0).positions[MINT].retry_sell_fraction == 0.0
+
+
+def test_failed_pending_buy_catchup_sell_is_retried(tmp_path):
+    from copytrader.executor import Fill
+
+    bot, rpc, state, jup, _ = make_bot(tmp_path)
+    state.pending_buys["sigB"] = {"mint": MINT, "trader": "orangie", "decimals": 6, "lamports": 100_000_000,
+                                  "trader_sig": "b1", "sig": "sigB", "at": NOW, "trader_remaining": 0.4}
+    bot.executor.resolve_pending_buy = lambda info: Fill(250_000_000, 0.1, "chain", "sigB")
+    real_sell = bot.executor.sell
+    bot.executor.sell = lambda *a: (_ for _ in ()).throw(SwapFailed("cena utekla"))
+    bot.resolve_pending_buys()
+    assert state.positions[MINT].retry_sell_fraction == pytest.approx(0.6)
+    bot.executor.sell = real_sell
+    bot.check_exits()
+    assert state.positions[MINT].token_raw == 250_000_000 - 150_000_000
+    assert rows(tmp_path)[-1]["reason"] == "retry"
+
+
+def test_failed_paper_swap_fee_is_booked_as_realized_loss(tmp_path):
+    bot, rpc, state, jup, _ = make_bot(tmp_path, paper_fill_delay_sec=3, paper_tx_cost_sol=0.002)
+    for i in range(3):
+        jup.price = 0.0004
+        bot.executor.sleep = lambda s: setattr(jup, "price", 0.0004 * 1.3)  # nákup selže
+        rpc.add(buy_tx(2.0, 5_000_000_000, sig=f"b{i}"))
+        bot.poll_once()
+    assert state.paper_sol_balance == pytest.approx(5.0 - 0.006)
+    assert state.realized_pnl_sol == pytest.approx(-0.006)
+    assert bot.today_pnl() == pytest.approx(-0.006)
+    assert state.score("orangie").pnl_sol == pytest.approx(-0.006)
+    r = rows(tmp_path)
+    assert [(x["side"], x["reason"]) for x in r] == [("buy", "failed_swap")] * 3
+    assert float(r[0]["pnl_sol"]) == -0.002 and float(r[0]["fee_sol"]) == 0.002 and float(r[0]["sol"]) == 0
+    assert all(x["reason"] in TRADE_REASONS for x in r)
+
+
+def test_failed_paper_exit_fee_is_booked_on_the_position(tmp_path):
+    bot, rpc, state, jup, _ = make_bot(tmp_path, paper_fill_delay_sec=3, paper_tx_cost_sol=0.002)
+    bot.executor.sleep = lambda s: None
+    rpc.add(buy_tx(2.0, 5_000_000_000, sig="b1"))
+    bot.poll_once()
+    pos = state.positions[MINT]
+    bot.executor.sleep = lambda s: setattr(jup, "price", jup.price * 0.5)
+    rpc.add(sell_tx(5_000_000_000, 5_000_000_000, 2.0, sig="s1"))  # celý prodej – selže
+    bot.poll_once()
+    assert pos.realized_pnl_sol == pytest.approx(-0.002)
+    row = rows(tmp_path)[-1]
+    assert (row["side"], row["reason"], row["position_id"]) == ("sell", "failed_swap", pos.position_id)
+    start, balance = 5.0, state.paper_sol_balance
+    assert state.realized_pnl_sol == pytest.approx(balance + pos.cost_sol - start)  # status sedí se zůstatkem
+
+
+def test_paper_buy_premium_reports_delayed_fill_price(tmp_path):
+    bot, rpc, state, jup, notes = make_bot(tmp_path, paper_fill_delay_sec=3, max_entry_premium_pct=5)
+    bot.executor.sleep = lambda s: setattr(jup, "price", 0.00044)  # za 3 s o 10 % dráž
+    rpc.add(buy_tx(2.0, 5_000_000_000, sig="b1"))
+    bot.poll_once()
+    row = rows(tmp_path)[0]
+    assert float(row["premium_pct"]) == pytest.approx(10, abs=0.05)
+    assert "+10% vs trader" in row["note"]
+    assert any("cena +10 % oproti traderovi" in m for m in notes.messages)
+
+
+def test_paper_slippage_is_empty_without_delayed_quote(tmp_path):
+    bot, rpc, state, jup, _ = make_bot(tmp_path, paper_fill_delay_sec=3)
+    bot.executor.sleep = lambda s: setattr(jup, "down", True)  # druhá kotace nejde
+    rpc.add(buy_tx(2.0, 5_000_000_000, sig="b1"))
+    bot.poll_once()
+    row = rows(tmp_path)[0]
+    assert "bez zpožděné kotace" in row["note"]
+    assert row["slippage_pct"] == "" and float(row["quoted_out"]) == pytest.approx(250)
+
+
+def test_paper_slippage_is_empty_with_zero_delay(tmp_path):
+    bot, rpc, state, jup, _ = make_bot(tmp_path, paper_fill_delay_sec=0)
+    rpc.add(buy_tx(2.0, 5_000_000_000, sig="b1"))
+    bot.poll_once()
+    rpc.add(sell_tx(5_000_000_000, 5_000_000_000, 2.0, sig="s1"))
+    bot.poll_once()
+    assert [r["slippage_pct"] for r in rows(tmp_path)] == ["", ""]

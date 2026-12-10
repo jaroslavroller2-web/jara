@@ -225,13 +225,14 @@ def test_riskier_explicit_settings_are_listed(tmp_path):
     cfg = load_config(write_cfg(tmp_path, owner))
     risky = " | ".join(risky_settings(cfg))
     for part in ("max_open_positions 10 (doporučeno 5)", "max_daily_loss_sol 0.3 (doporučeno 0.1)",
-                 "sol_reserve 0.02 (doporučeno 0.05)", "trader_max_loss_sol 0 (vypnuto",
-                 "paper_start_sol 5 (doporučeno 1"):
+                 "sol_reserve 0.02 (doporučeno 0.05)", "trader_max_loss_sol 0 (vypnuto"):
         assert part in risky
+    assert "paper_start_sol" not in risky  # má vlastní zprávu (bankroll_warning)
     bot, *_ = make_bot(tmp_path)
     bot.cfg = cfg
     notes = bot.startup_notices()
-    assert len(notes) == 1 and notes[0].startswith("⚠️ Tvoje nastavení je odvážnější než doporučené: ")
+    assert len(notes) == 2 and notes[0].startswith("⚠️ Tvoje nastavení je odvážnější než doporučené: ")
+    assert notes[1].startswith("⚠️ Papír běží na 5 SOL, naživo plánuješ 1 SOL – ")
 
 
 def test_explicit_keys_is_not_a_config_option(tmp_path):

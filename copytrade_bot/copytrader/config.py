@@ -201,9 +201,7 @@ def risky_settings(cfg: Config) -> list[str]:
             out.append(f"{key} {value:g} (vypnuto, doporučeno {default:g})")
         elif (direction == "up" and value > default) or (direction == "down" and value < default):
             out.append(f"{key} {value:g} (doporučeno {default:g})")
-    if not cfg.is_live and "paper_start_sol" in cfg.explicit_keys and cfg.paper_start_sol != cfg.live_bankroll_sol:
-        out.append(f"paper_start_sol {cfg.paper_start_sol:g} (doporučeno {cfg.live_bankroll_sol:g} = live_bankroll_sol – "
-                   "stejně jako skutečný účet, jinak papír kupuje jinými částkami a poplatky váží jinak než naživo)")
+    # paper_start_sol jiný než live_bankroll_sol hlásí samostatná zpráva (bankroll_warning).
     return out
 
 
@@ -215,4 +213,5 @@ def bankroll_warning(cfg: Config) -> str:
     if not {"paper_start_sol", "live_bankroll_sol"} & cfg.explicit_keys:
         return ""  # jen výchozí hodnoty (Config bez souboru) – jako u risky_settings
     return (f"⚠️ Papír běží na {cfg.paper_start_sol:g} SOL, naživo plánuješ {cfg.live_bankroll_sol:g} SOL – "
-            "velikosti nákupů a poměr poplatků nebudou srovnatelné.")
+            "velikosti nákupů a poměr poplatků nebudou srovnatelné. Doporučeno: paper_start_sol stejně "
+            "jako live_bankroll_sol.")

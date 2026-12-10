@@ -29,7 +29,14 @@ class Unsellable(SkipTrade):
 
 class SwapFailed(SkipTrade):
     """Swap nevyšel, ale token prodat jde (Jupiter dal nabídku) – např. transakce na chainu
-    selhala kvůli skluzu. Nic se nezměnilo kromě zaplaceného poplatku."""
+    selhala kvůli skluzu. Nic se nezměnilo kromě zaplaceného poplatku.
+
+    fee_sol = poplatek, který se za neúspěšný swap strhl (papír); bot ho zaúčtuje jako ztrátu.
+    None = neznámý (live ho z chainu nečte)."""
+
+    def __init__(self, message: str, fee_sol: float | None = None):
+        super().__init__(message)
+        self.fee_sol = fee_sol
 
 
 class PendingTx(SkipTrade):
@@ -70,6 +77,9 @@ class Fill:
     fee_sol: float | None = None  # poplatek transakce (papír: paper_tx_cost_sol, live: meta.fee z chainu)
     block_time: int | None = None  # live: blockTime naší transakce
     note: str = ""  # poznámka simulace / provedení (např. „bez zpožděné kotace“)
+    # Papír: False = druhá (zpožděná) kotace neproběhla (paper_fill_delay_sec 0 nebo nešla),
+    # skluz tedy změřený není a v deníku zůstane prázdný.
+    slippage_measured: bool = True
 
 
 def sell_slippage_bps(cfg: Config) -> int:
@@ -191,37 +201,42 @@ class PaperExecutor(BaseExecutor):
     def available_sol(self) -> float:
         return self.state.paper_sol_balance
 
-    def _delayed_out(self, requote, t0_out: int, slippage_bps: int, what: str) -> tuple[int, str]:
-        """Nabídka po paper_fill_delay_sec: (výstup, poznámka). SwapFailed = cena utekla víc,
-        než dovolí skluz (naživo by transakce na chainu selhala), poplatek se strhne."""
+    def _delayed_out(self, requote, t0_out: int, slippage_bps: int, what: str) -> tuple[int, str, bool]:
+        """Nabídka po paper_fill_delay_sec: (výstup, poznámka, skluz změřen). SwapFailed = cena
+        utekla víc, než dovolí skluz (naživo by transakce na chainu selhala), poplatek se strhne."""
         delay = self.cfg.paper_fill_delay_sec
         if delay <= 0:
-            return t0_out, ""
+            return t0_out, "", False
         self.sleep(delay)
         try:
             out = int(requote()["outAmount"])
         except (JupiterError, KeyError, TypeError, ValueError) as exc:
             log.warning("Zpožděná kotace %s nejde (%s), plním za první nabídku", what, exc)
-            return t0_out, "bez zpožděné kotace"
+            return t0_out, "bez zpožděné kotace", False
         if out < t0_out * (1 - slippage_bps / 1e4):
             fee = self.cfg.paper_tx_cost_sol
             self.state.paper_sol_balance -= fee
             drop = (1 - out / t0_out) * 100 if t0_out else 0.0
             raise SwapFailed(
                 f"{what}: za {delay:g} s cena utekla o {drop:.0f} % (víc než skluz {slippage_bps / 100:g} %) – "
-                f"naživo by transakce selhala, papírově zaplacen jen poplatek {fee:g} SOL"
+                f"naživo by transakce selhala, papírově zaplacen jen poplatek {fee:g} SOL",
+                fee_sol=fee,
             )
-        return out, ""
+        return out, "", True
 
     def buy(self, signal: SwapSignal, lamports: int) -> Fill:
         sol = lamports / LAMPORTS_PER_SOL
         try:
             quote, premium = self._buy_quote(signal, lamports)
             t0 = int(quote["outAmount"])
-            out, note = self._delayed_out(
+            out, note, measured = self._delayed_out(
                 lambda: self.jup.quote_buy(signal.mint, lamports, self.cfg.slippage_bps), t0,
                 self.cfg.slippage_bps, "nákup")
-            fill = Fill(out, sol, "jupiter", premium_pct=premium, quoted_out=t0, note=note)
+            if premium is not None and out > 0 and out != t0:
+                # Filtr viděl první nabídku, plní se ale za pozdější: přirážku hlásit podle skutečné ceny.
+                premium = ((1 + premium / 100) * t0 / out - 1) * 100
+            fill = Fill(out, sol, "jupiter", premium_pct=premium, quoted_out=t0, note=note,
+                        slippage_measured=measured)
         except JupiterError as exc:
             if exc.route:  # Jupiter token nekoupí (žádná cesta) – ani naživo by to nešlo
                 raise SkipTrade(f"Jupiter token nekoupí: {exc}") from exc
@@ -241,10 +256,11 @@ class PaperExecutor(BaseExecutor):
         try:
             quote = self.jup.quote_sell(position.mint, token_raw, self.cfg.slippage_bps)
             t0 = int(quote["outAmount"])
-            out, note = self._delayed_out(
+            out, note, measured = self._delayed_out(
                 lambda: self.jup.quote_sell(position.mint, token_raw, self.cfg.slippage_bps), t0,
                 sell_slippage_bps(self.cfg), "prodej")
-            fill = Fill(token_raw, out / LAMPORTS_PER_SOL, "jupiter", quoted_out=t0 / LAMPORTS_PER_SOL, note=note)
+            fill = Fill(token_raw, out / LAMPORTS_PER_SOL, "jupiter", quoted_out=t0 / LAMPORTS_PER_SOL, note=note,
+                        slippage_measured=measured)
         except JupiterError as exc:
             if signal is None:  # vlastní výstup bez ceny neprovádět – zkusí se při další kontrole
                 raise _sell_error(exc) from exc

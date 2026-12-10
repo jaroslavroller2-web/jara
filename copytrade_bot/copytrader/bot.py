@@ -297,9 +297,11 @@ class CopyBot:
             self.state.pending_buys[exc.sig] = dict(entry or {}, **ctx, sig=exc.sig, before=exc.before,
                                                     out_raw=exc.out_raw, at=exc.at)
             raise
-        except SkipTrade:  # neodešlo, nebo na chainu definitivně selhalo – nic nesledovat
+        except SkipTrade as exc:  # neodešlo, nebo na chainu definitivně selhalo – nic nesledovat
             if self._signed_buy:
                 self.state.pending_buys.pop(self._signed_buy, None)
+            if isinstance(exc, SwapFailed):
+                self._book_failed_swap(trader.name, signal.mint, "buy", exc, None)
             raise
         finally:
             self._signing = None
@@ -457,15 +459,31 @@ class CopyBot:
             self.notifier.send(f"🔴 {trader.name} PRODAL {pct:.0f} % pozice {short(signal.mint)}")
             note = f"{pct:.0f}% pozice tradera"
         full_exit = signal.sell_fraction >= 0.99
-        amount = pos.token_raw if full_exit else int(pos.token_raw * signal.sell_fraction)
+        fraction = signal.sell_fraction
+        if not full_exit and pos.retry_sell_fraction > 0:  # předchozí podíl tradera se ještě neprodal
+            fraction = 1 - (1 - pos.retry_sell_fraction) * (1 - fraction)
+            note += f" + {pos.retry_sell_fraction * 100:.0f}% z dřívějšího neprošlého prodeje"
+        pos.retry_sell_fraction = 0.0  # celý odchod ho pokryje (exit_requested), jinak je v `fraction`
+        amount = pos.token_raw if full_exit else int(pos.token_raw * fraction)
         if not pos.trader_sold:  # první prodej tradera: vyhodnotí se, až se náš prodej zaúčtuje
             pos.trader_sold, pos.dump_check_pending = True, True
             pos.trader_sold_at = signal.block_time or self.now()
         if full_exit:  # kdyby náš prodej selhal, check_exits ho zkusí znovu
             pos.exit_requested = True
         reason = "outflow" if signal.outflow else "copy" if full_exit else "partial_copy"
-        pnl = self.sell_position(pos, amount, full_exit, signal, note,
-                                 fraction=None if full_exit else signal.sell_fraction, reason=reason)
+        try:
+            pnl = self.sell_position(pos, amount, full_exit, signal, note,
+                                     fraction=None if full_exit else fraction, reason=reason)
+        except PendingTx:  # odešlo – o výsledku rozhodne check_exits
+            raise
+        except SkipTrade as exc:
+            if full_exit:  # exit_requested: check_exits to zkusí znovu
+                raise
+            # Část: zapamatovat si podíl tradera, jinak by se už neprodal (kontrola zůstatku
+            # vidí u tradera stejný zůstatek, jaký čeká, a exit_requested je jen pro celý odchod).
+            pos.retry_sell_fraction = fraction
+            raise SkipTrade(f"{exc} – prodej {fraction * 100:.0f} % pozice zkusím znovu při další "
+                            "kontrole výstupů") from exc
         if pnl is None and pos.dump_check_pending:  # nebylo co prodat – vyhodnotit hned
             pos.dump_check_pending = False
             self.check_quick_dump(trader.name, pos, pos.trader_sold_at or self.now(), None)
@@ -519,8 +537,10 @@ class CopyBot:
             pos.pending_full, pos.pending_note, pos.pending_tp = full_exit, note, tp
             pos.pending_trader_sig = trader_sig
             raise
-        except SkipTrade:  # neodešlo, nebo na chainu selhalo – nic nečeká
+        except SkipTrade as exc:  # neodešlo, nebo na chainu selhalo – nic nečeká
             pos.pending_sig, pos.pending_trader_sig = None, ""
+            if isinstance(exc, SwapFailed):
+                self._book_failed_swap(pos.trader, pos.mint, "sell", exc, pos)
             raise
         finally:
             self._signing = None
@@ -585,6 +605,26 @@ class CopyBot:
             f"{self.state.realized_pnl_sol:+.3f} SOL"
         )
         return pnl
+
+    def _book_failed_swap(self, trader_name: str, mint: str, side: str, exc: SwapFailed,
+                          pos: Position | None) -> None:
+        """Swap selhal, ale poplatek se zaplatil (papír: paper_tx_cost_sol): zaúčtovat ho jako
+        realizovanou ztrátu (denní limit, ztráta tradera, status) a zapsat do deníku, ať
+        trades.csv a „Realizovaný zisk/ztráta“ sedí s papírovým zůstatkem."""
+        fee = getattr(exc, "fee_sol", None)
+        if not fee or fee <= 0:
+            return
+        if pos is not None:
+            pos.realized_pnl_sol -= fee
+        self.record_pnl(trader_name, -fee, False, 0.0)
+        log_trade(self.cfg.state_dir, {
+            "mode": self.cfg.mode, "side": side, "trader": trader_name, "mint": mint, "sol": 0,
+            "tokens": 0, "pnl_sol": round(-fee, 6), "price_source": "failed", "our_signature": "",
+            "trader_signature": "", "note": str(exc)[:300],
+            "position_id": pos.position_id if pos is not None else "", "reason": "failed_swap",
+            "trader_price_sol": _g(pos.trader_price_sol) if pos is not None else "",
+            "sol_usd": _g(self._sol_usd(), 5), "fee_sol": _g(fee),
+        })
 
     def remember_closed(self, mint: str) -> None:
         """Zapamatuje si prodaný token kvůli rebuy_cooldown_min (staré záznamy zahodí)."""
@@ -657,6 +697,17 @@ class CopyBot:
         if pos.exit_requested:
             self.sell_position(pos, pos.token_raw, True, None, "prodej po traderovi (opakovaný pokus)",
                                reason="retry")
+            return
+        if pos.retry_sell_fraction > 0:  # částečný prodej po traderovi předtím selhal
+            fraction = pos.retry_sell_fraction
+            try:
+                self.sell_position(pos, int(pos.token_raw * fraction), False, None,
+                                   f"{fraction * 100:.0f}% pozice – prodej po traderovi (opakovaný pokus)",
+                                   fraction=fraction, reason="retry")
+            except PendingTx:  # odešlo – po potvrzení by se jinak prodalo podruhé
+                pos.retry_sell_fraction = 0.0
+                raise
+            pos.retry_sell_fraction = 0.0
             return
         age_h = (self.now() - pos.opened_at) / 3600
         if cfg.max_hold_hours > 0 and age_h >= cfg.max_hold_hours:
@@ -736,6 +787,8 @@ class CopyBot:
                                            reason="partial_copy")
                     except SkipTrade as exc:
                         log.warning("Dorovnání prodeje tradera %s: %s", short(info["mint"]), exc)
+                        if not isinstance(exc, PendingTx) and info["mint"] in self.state.positions:
+                            pos.retry_sell_fraction = 1 - remaining  # prodá check_exits (reason retry)
             self.state.save()
 
     # --- kontrola zůstatku tradera: prodej, který jsme neviděli ------------
@@ -968,8 +1021,10 @@ class CopyBot:
         else:
             filled = gross
         # skluz jen tam, kde je skutečný výsledek známý (ne odhad podle nabídky)
-        measured = (fill.price_source == "chain" or (side == "buy" and fill.price_source == "balance")
-                    or (not self.cfg.is_live and fill.price_source == "jupiter"))
+        # (papír: jen když druhá kotace po paper_fill_delay_sec opravdu proběhla)
+        measured = getattr(fill, "slippage_measured", True) and (
+            fill.price_source == "chain" or (side == "buy" and fill.price_source == "balance")
+            or (not self.cfg.is_live and fill.price_source == "jupiter"))
         slippage = (quoted - filled) / quoted * 100 if quoted and measured else None
         trader_price = pos.trader_price_sol
         premium = (our_price / trader_price - 1) * 100 if side == "buy" and our_price and trader_price else None
@@ -1075,7 +1130,7 @@ class CopyBot:
             notes.append("⚠️ Tvoje nastavení je odvážnější než doporučené: " + ", ".join(risky)
                          + ". Viz config.example.yaml a README (Velikost pozic).")
         bankroll = bankroll_warning(self.cfg)
-        if bankroll and not any(r.startswith("paper_start_sol ") for r in risky):  # neopakovat totéž
+        if bankroll:  # samostatně – risky_settings paper_start_sol neuvádí
             notes.append(bankroll)
         moved = migrate_trades(self.cfg.state_dir)
         if moved:

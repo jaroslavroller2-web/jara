@@ -50,6 +50,9 @@ class Position:
     pending_note: str = ""
     pending_tp: bool = False  # šlo o take profit
     exit_requested: bool = False  # trader prodal vše, ale náš prodej selhal – zkoušet znovu
+    # Trader prodal část, ale náš prodej stejného podílu selhal (např. papír: cena za
+    # paper_fill_delay_sec utekla víc než skluz): tento podíl pozice prodá check_exits (reason retry).
+    retry_sell_fraction: float = 0.0
     exit_failures: int = 0  # neúspěšné pokusy o prodej za sebou
     next_exit_try: float = 0.0  # dřív se o prodej nepokoušet (prodleva po chybách)
     unsellable_since: float | None = None  # od kdy Jupiter token neprodá
@@ -309,6 +312,7 @@ TRADE_REASONS = (
     "take_profit", "stop_loss", "max_hold",
     "write_off",     # neprodejný token odepsán jako ztráta
     "pending_late",  # transakce potvrzená až dodatečně (live)
+    "failed_swap",   # swap selhal (papír: cena za paper_fill_delay_sec utekla víc než skluz) – jen poplatek
 )
 
 
