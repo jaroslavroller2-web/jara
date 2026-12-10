@@ -33,6 +33,13 @@ RECONCILE_DROP_PCT = 25  # zůstatek klesl aspoň o tolik % = prodat stejný pod
 # Obchod tradera s blockTime nejvýš o tolik po kontrole zůstatku se bere jako už v ní započtený
 # (rozdíl hodin chainu a počítače). Prodej, který tím přehlédneme, zachytí další kontrola.
 RECONCILE_CLOCK_SLACK_SEC = 15
+# Zahlcená peněženka tradera (flood_max_sig_per_min): rychlost se posuzuje až od tolika nových
+# podpisů (pár rychlých obchodů tradera za sebou není záplava), zahlcení skončí, když dotazy
+# FLOOD_CLEAR_SEC ukazují pod polovinou prahu, a zůstatek tradera, od kterého držíme pozice, se
+# mezitím ověřuje každých FLOOD_RECONCILE_SEC (jeho prodeje bot nevidí).
+FLOOD_MIN_SIGS = 20
+FLOOD_CLEAR_SEC = 600
+FLOOD_RECONCILE_SEC = 30
 MIN_POLL_GAP_SEC = 0.5  # i při záplavě zpráv z websocketu se ptát nejvýš 2x za sekundu
 JUP_DOWN_ALERT_SEC = 600  # Jupiter tolik s nedal cenu žádné otevřené pozici = oznámení
 CLOCK_CHECK_SEC = 6 * 3600  # jak často porovnat hodiny počítače s blockchainem
@@ -136,6 +143,10 @@ class CopyBot:
         self.watcher: TradeWatcher | None = None  # websocket (run_forever)
         self.fast_until: float | None = None  # monotónní čas: do té doby rychlé dotazování po probuzení
         self._budget_logged_day = ""  # den, kdy log už hlásil překročení rpc_daily_budget
+        # --- zahlcení peněženek (flood_max_sig_per_min) ---
+        self._newest_block_time: dict[str, int] = {}  # wallet -> blockTime nejnovějšího viděného podpisu
+        self._incomplete: dict[str, int] = {}  # trader -> kolikrát za sebou nešlo dočíst všechny podpisy
+        self._calm_since: dict[str, float] = {}  # zahlcený trader -> od kdy je provoz pod polovinou prahu
         usage = self.rpc_usage
         if usage is not None:  # dnešní počet RPC dotazů pokračuje i po restartu
             usage.restore(cfg.state_dir)
@@ -220,6 +231,94 @@ class CopyBot:
             before = page[-1]["signature"]
         return sigs, False
 
+    def _sig_rate(self, trader: Trader, sigs: list[dict], complete: bool) -> float | None:
+        """Kolik podpisů za minutu peněženka dostává (podle blockTime nových podpisů). Když sahají
+        až k minulému dotazu, počítá se od posledního viděného podpisu. None = čas neznámý."""
+        newest = sigs[0].get("blockTime") if sigs else None
+        start = self._newest_block_time.get(trader.wallet) if complete else None
+        if newest:
+            self._newest_block_time[trader.wallet] = newest
+        if not sigs:
+            return 0.0
+        if start is None:
+            start = sigs[-1].get("blockTime")
+        if not newest or not start:
+            return None
+        return len(sigs) * 60 / max(1, newest - start)
+
+    def _check_flood(self, trader: Trader, sigs: list[dict], complete: bool) -> bool:
+        """Hlídání zahlcené peněženky – ještě před stahováním transakcí. Zahlcená = víc podpisů za
+        minutu než flood_max_sig_per_min, nebo dvakrát za sebou víc nových podpisů, než jde dočíst.
+        Pak bot nákupy od tradera nekopíruje a jeho transakce nestahuje (každá by stála dotaz a
+        zdržela kopírování ostatních traderů). Skončí, když 10 min všechny dotazy ukazují pod
+        polovinou prahu. Oznámení jen při změně. Vrací True = transakce teď nestahovat."""
+        limit, name = self.cfg.flood_max_sig_per_min, trader.name
+        if limit <= 0:  # hlídání vypnuté (i když bylo zahlcení uložené dřív)
+            if self.state.flooded_traders.pop(name, None) is not None:
+                self.state.save()
+            return False
+        rate = self._sig_rate(trader, sigs, complete)
+        streak = 0 if complete else self._incomplete.get(name, 0) + 1
+        self._incomplete[name] = streak
+        flooded = self.state.flooded_traders.get(name)
+        if flooded is None:
+            if rate is not None and len(sigs) >= FLOOD_MIN_SIGS and rate > limit:
+                why = f"~{rate:.0f} podpisů za minutu, práh flood_max_sig_per_min {limit:g}"
+            elif streak >= 2:
+                why = (f"dvakrát za sebou víc než {self.cfg.catchup_max_pages * SIGNATURE_PAGE} "
+                       "nových transakcí")
+            else:
+                return False
+            self.state.flooded_traders[name] = {"since": self.now(), "rate": round(rate or 0.0, 1)}
+            self._calm_since.pop(name, None)
+            self.state.save()
+            self._notify_flood(trader, why)
+            return True
+        if complete and rate is not None and rate < limit / 2:
+            calm = self._calm_since.setdefault(name, self.now())
+            if self.now() - calm >= FLOOD_CLEAR_SEC:
+                del self.state.flooded_traders[name]
+                self._calm_since.pop(name, None)
+                self.state.save()
+                self.notifier.send(f"✅ {name}: zahlcení skončilo ({FLOOD_CLEAR_SEC // 60} min pod "
+                                   f"{limit / 2:g} podpisů za minutu) – zase kopíruji jeho obchody.")
+                return False
+        else:
+            self._calm_since.pop(name, None)
+        if rate is not None:
+            flooded["rate"] = round(rate, 1)
+        return True
+
+    def _notify_flood(self, trader: Trader, why: str) -> None:
+        msg = (f"🌊 {trader.name}: peněženku zahlcují cizí transakce ({why}). Nákupy od něj nekopíruji "
+               "a jeho transakce nestahuji, ať nezdržuje kopírování ostatních traderů. Až zahlcení "
+               f"{FLOOD_CLEAR_SEC // 60} min ustane, ozvu se. Když to potrvá, vypni ho v configu "
+               "(enabled: false) – websocket kvůli němu bota pořád budí a stojí to dotazy na RPC.")
+        held = sorted({p.mint for p in self.state.positions.values() if p.trader == trader.name})
+        if held:
+            tokens = ", ".join(short(m) for m in held)
+            reason = self._reconcile_unavailable()
+            if reason:
+                msg += (f" Jeho prodeje teď nevidím a ověřit zůstatek nejde ({reason}) – pozice {tokens} "
+                        "chrání jen stop-loss, take-profit a max_hold_hours, zkontroluj je ručně.")
+            else:
+                msg += (f" Jeho prodeje teď nevidím – u pozic {tokens} ověřuji jeho zůstatek každých "
+                        f"{FLOOD_RECONCILE_SEC} s.")
+        self.notifier.send(msg)
+
+    def reconcile_flooded(self) -> None:
+        """Zahlcený trader, od kterého držíme pozice: jeho prodeje bot nevidí, tak častěji ověřit
+        jeho zůstatek (jen s Helius RPC, viz reconcile_trader)."""
+        for trader in self.traders:
+            if self.stop.is_set():
+                return
+            if trader.name not in self.state.flooded_traders:
+                continue
+            try:
+                self.reconcile_trader(trader)
+            except Exception as exc:  # jeden trader nesmí shodit ostatní
+                log.error("Kontrola zůstatku %s selhala: %s", trader.name, exc)
+
     def _held_mints(self, trader: Trader) -> set[str]:
         """Tokeny, které držíme (nebo kupujeme) jako kopii tohoto tradera."""
         mints = {m for m, p in self.state.positions.items() if p.trader == trader.name}
@@ -239,7 +338,18 @@ class CopyBot:
                 self.state.save()
                 log.info("Sleduji %s (%s)", trader.name, trader.wallet)
             return False
-        sigs, complete = self._new_signatures(trader, last)
+        if self.cfg.flood_max_sig_per_min > 0 and trader.name in self.state.flooded_traders:
+            # Zahlcený: jen nejnovější stránka – na rychlost a posun kurzoru stačí.
+            sigs = self.rpc.signatures_for_address(trader.wallet, limit=SIGNATURE_PAGE, until=last)
+            complete = len(sigs) < SIGNATURE_PAGE
+        else:
+            sigs, complete = self._new_signatures(trader, last)
+        if self._check_flood(trader, sigs, complete):
+            # Zahlcený: žádnou transakci nestahovat (ani úspěšnou), jen posunout kurzor.
+            if sigs:
+                self.state.last_signatures[trader.wallet] = sigs[0]["signature"]
+                self.state.save()
+            return False
         if not sigs:
             return False
 
@@ -343,6 +453,9 @@ class CopyBot:
                             "pokračovat: python -m copytrader resume")
         if trader.name in self.state.paused_traders:
             raise SkipTrade(f"trader je pozastavený ({self.state.paused_traders[trader.name]})")
+        if trader.name in self.state.flooded_traders:
+            raise SkipTrade("peněženku tradera zahlcují cizí transakce – nákupy od něj nekopíruji, "
+                            "dokud zahlcení neskončí")
         if cfg.max_daily_loss_sol > 0 and self.today_pnl() <= -cfg.max_daily_loss_sol:
             raise SkipTrade(
                 f"denní limit ztráty {cfg.max_daily_loss_sol} SOL dosažen ({self.today_pnl():+.3f} SOL), "
@@ -350,11 +463,16 @@ class CopyBot:
             )
         if signal.block_time and self.now() - signal.block_time > cfg.max_copy_delay_sec:
             raise SkipTrade(f"obchod je starší než {cfg.max_copy_delay_sec:.0f} s")
-        if signal.sol_amount is not None and signal.sol_amount < cfg.min_trader_buy_sol:
-            raise SkipTrade(f"trader dal jen {signal.sol_amount:.3f} SOL (min {cfg.min_trader_buy_sol})")
+        self.check_trader_size(signal)
         if signal.mint in self.state.positions or any(
                 b["mint"] == signal.mint for b in self.state.pending_buys.values()):
             raise SkipTrade("tento token už držíme")
+        if (cfg.copy_first_buy_only
+                and signal.trader_pre_raw > signal.token_amount_raw * cfg.first_buy_pre_tolerance_pct / 100):
+            held_pct = signal.trader_pre_raw / signal.token_amount_raw * 100
+            raise SkipTrade(f"trader token už držel (před nákupem {held_pct:.0f} % tohoto nákupu) – dokupuje, "
+                            "kopíruji jen jeho první nákup (copy_first_buy_only)")
+        self.check_reentry(trader, signal)
         closed_at = self.state.closed_mints.get(signal.mint)
         if cfg.rebuy_cooldown_min > 0 and closed_at and self.now() - closed_at < cfg.rebuy_cooldown_min * 60:
             raise SkipTrade(
@@ -402,6 +520,45 @@ class CopyBot:
                            "; ".join(n for n in (liquidity, holders) if n), liquidity,
                            trader_balance=signal.trader_balance_after, trader_price=ctx["trader_price_sol"],
                            detect_delay=detect_delay, trader_block_time=signal.block_time)
+
+    def check_trader_size(self, signal: SwapSignal) -> None:
+        """min_trader_buy_sol: malé („testovací“) nákupy tradera nekopírovat. Nákup za USDC/USDT se
+        přepočítá aktuální cenou SOL; když ji Jupiter nedá, nákup projde."""
+        cfg = self.cfg
+        if signal.sol_amount is not None:
+            if signal.sol_amount < cfg.min_trader_buy_sol:
+                raise SkipTrade(f"trader dal jen {signal.sol_amount:.3f} SOL (min {cfg.min_trader_buy_sol})")
+            return
+        sol_usd = self._sol_usd() if signal.quote in ("USDC", "USDT") else None
+        if sol_usd and signal.quote_amount / sol_usd < cfg.min_trader_buy_sol:
+            raise SkipTrade(f"trader dal jen {signal.quote_amount:.2f} {signal.quote} "
+                            f"(≈ {signal.quote_amount / sol_usd:.3f} SOL, min {cfg.min_trader_buy_sol})")
+
+    def _exit_key(self, trader: Trader, mint: str) -> str:
+        return f"{trader.name}:{mint}"
+
+    def check_reentry(self, trader: Trader, signal: SwapSignal) -> None:
+        """Trader se vrací do tokenu, který před chvílí celý prodal: do trader_reentry_block_min
+        takový nákup nekopírovat (prodej jeho „výstupu“ nemusí být konec – viz TRADERS.md, Cented)."""
+        block = self.cfg.trader_reentry_block_min
+        exited = self.state.trader_exits.get(self._exit_key(trader, signal.mint))
+        if block <= 0 or exited is None:
+            return
+        ago = (signal.block_time or self.now()) - exited
+        if ago < block * 60:
+            raise SkipTrade(f"trader token celý prodal před {max(0.0, ago) / 60:.0f} min a vrací se – návrat "
+                            f"nekopíruji (trader_reentry_block_min {block:g})")
+        log.info("%s se vrací do %s po %.0f min (po trader_reentry_block_min)", trader.name,
+                 short(signal.mint), ago / 60)
+
+    def _remember_trader_exit(self, trader: Trader, signal: SwapSignal) -> None:
+        """Trader prodal celou pozici (i token, který nekopírujeme) – pro check_reentry."""
+        block = self.cfg.trader_reentry_block_min
+        if block <= 0 or signal.sell_fraction < 0.99:
+            return
+        now = self.now()
+        self.state.trader_exits = {k: t for k, t in self.state.trader_exits.items() if now - t < block * 60}
+        self.state.trader_exits[self._exit_key(trader, signal.mint)] = signal.block_time or now
 
     def _refresh_trader_balance(self, trader: Trader, signal: SwapSignal) -> None:
         """Trader přikoupil token, který od něj už držíme (nebo kupujeme): zapamatovat jeho nový
@@ -546,6 +703,7 @@ class CopyBot:
     # --- prodej ----------------------------------------------------------
 
     def on_sell(self, trader: Trader, signal: SwapSignal) -> None:
+        self._remember_trader_exit(trader, signal)
         pos = self.state.positions.get(signal.mint)
         if not pos or pos.trader != trader.name:
             pending = next((b for b in self.state.pending_buys.values()
@@ -1238,6 +1396,8 @@ class CopyBot:
                f"Dnes {self.today_pnl():+.3f} SOL, celkem {s.realized_pnl_sol:+.3f} SOL.")
         if s.paused_traders:
             msg += " Pozastavení: " + ", ".join(s.paused_traders) + "."
+        if s.flooded_traders:
+            msg += " Zahlcení (nákupy nekopíruji): " + ", ".join(s.flooded_traders) + "."
         if s.halted:
             msg += f" Nákupy zastavené: {s.halted}."
         self.flush_uptime()
@@ -1597,6 +1757,7 @@ class CopyBot:
         last_exit_check = 0.0
         last_poll: float | None = None  # monotónní čas posledního dotazu na transakce traderů
         last_reconcile = 0.0  # hned po startu: mezitím mohl trader prodat
+        last_flood_reconcile = 0.0
         last_heartbeat = self.now()
         last_alive_save = last_uptime_flush = self.now()
         force_reconcile = catchup is not None
@@ -1639,6 +1800,9 @@ class CopyBot:
                                        and self.now() - last_reconcile >= cfg.trader_reconcile_min * 60):
                     self.reconcile_all()  # po výpadku i s trader_reconcile_min 0: neověří, ale nic nerozbije
                     last_reconcile, force_reconcile = self.now(), False
+                if self.state.flooded_traders and self.now() - last_flood_reconcile >= FLOOD_RECONCILE_SEC:
+                    self.reconcile_flooded()
+                    last_flood_reconcile = self.now()
                 first_loop = self.loop_done_mono is None
                 self._loop_done()
                 if first_loop and cfg.healthcheck_url:

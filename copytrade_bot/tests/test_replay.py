@@ -396,7 +396,7 @@ def rounds_chain(n, gap):
 
 def test_rebuy_within_cooldown_not_replayed(tmp_path):
     # kola po 20 min: další nákup přijde 10 min po jeho prodeji – bot ho kvůli cooldownu nekoupí
-    res, crpc = run(Chain(rounds_chain(3, 1200)), tmp_path, conf=cfg(rebuy_cooldown_min=240))
+    res, crpc = run(Chain(rounds_chain(3, 1200)), tmp_path, conf=cfg(rebuy_cooldown_min=240, trader_reentry_block_min=0))
     assert res.closed == 3 and res.cooldown_skipped == 2
     assert [t.buy_sig for t in res.trips] == ["tb0"]
     assert res.trips[0].copies[5].status == OK
@@ -407,12 +407,12 @@ def test_rebuy_after_cooldown_or_cooldown_off_is_replayed(tmp_path):
     # kola po 5 h (prodej + 4 h 50 min): cooldown 240 min už vypršel
     res, _ = run(Chain(rounds_chain(3, 5 * 3600)), tmp_path, conf=cfg(rebuy_cooldown_min=240))
     assert res.cooldown_skipped == 0 and len(res.trips) == 3
-    res, _ = run(Chain(rounds_chain(3, 1200)), tmp_path / "b", conf=cfg(rebuy_cooldown_min=0))
+    res, _ = run(Chain(rounds_chain(3, 1200)), tmp_path / "b", conf=cfg(rebuy_cooldown_min=0, trader_reentry_block_min=0))
     assert res.cooldown_skipped == 0 and len(res.trips) == 3
 
 
-def test_min_trader_buy_applies_per_buy(tmp_path):
-    # první nákup 0,2 SOL (bot přeskočí), dokup 2 SOL o 30 s později (bot zkopíruje)
+def small_first_buy_chain():
+    """První nákup 0,2 SOL, dokup 2 SOL o 30 s později, prodej všeho po 10 min."""
     tok1, tok2 = price_tokens(0.2, 1e-6), price_tokens(2.0, 1.1e-6)
     txs = [swap("tb", T0, WALLET, "buy", 0.2, tok1),
            swap("add", T0 + 30, WALLET, "buy", 2.0, tok2, user_pre=tok1)]
@@ -421,7 +421,12 @@ def test_min_trader_buy_applies_per_buy(tmp_path):
     txs.append(swap("ts", T0 + 600, WALLET, "sell", 2.2e-6 * total / 10**DEC, total, user_pre=total))
     txs += [swap(f"x{i}", T0 + 606 + i, f"S{i}", "sell", 1.0, price_tokens(1.0, 2.2e-6), user_pre=10**12)
             for i in range(3)]
-    res, _ = run(Chain(txs), tmp_path, conf=cfg(min_trader_buy_sol=0.5))
+    return txs
+
+
+def test_min_trader_buy_applies_per_buy(tmp_path):
+    # s copy_first_buy_only: false bot malý první nákup přeskočí a dokup 2 SOL zkopíruje
+    res, _ = run(Chain(small_first_buy_chain()), tmp_path, conf=cfg(min_trader_buy_sol=0.5, copy_first_buy_only=False))
     assert res.small_skipped == 0 and len(res.trips) == 1
     t = res.trips[0]
     assert t.buy_sig == "add"
@@ -486,3 +491,20 @@ def test_stale_exit_price_beyond_cap_is_unavailable(tmp_path):
     assert t.copies[5].status == UNAVAILABLE
     assert t.copies[60].status == OK
     assert t.copies[60].return_pct == pytest.approx((2.2 / 1.1 - 1) * 100, rel=1e-3)
+
+
+def test_first_buy_only_does_not_replay_add_on(tmp_path):
+    # výchozí copy_first_buy_only: malý první nákup přeskočen a dokup se taky nekopíruje
+    res, _ = run(Chain(small_first_buy_chain()), tmp_path, conf=cfg(min_trader_buy_sol=0.5))
+    assert res.trips == [] and res.addon_skipped == 1 and res.small_skipped == 0
+    assert "1× jen dokupy – kopíruje se první nákup" in format_replay("t", res, 1.0)
+
+
+def test_trader_reentry_block_in_replay(tmp_path):
+    # kola po 20 min: trader se vrací 10 min po prodeji celé pozice – blok 30 min ho nekopíruje
+    res, _ = run(Chain(rounds_chain(3, 1200)), tmp_path, conf=cfg(rebuy_cooldown_min=0, trader_reentry_block_min=30))
+    assert res.reentry_skipped == 2 and [t.buy_sig for t in res.trips] == ["tb0"]
+    assert "2× návrat tradera do 30 min po jeho prodeji" in format_replay("t", res, 1.0)
+    # po 5 h blok dávno skončil
+    res, _ = run(Chain(rounds_chain(3, 5 * 3600)), tmp_path / "b", conf=cfg(rebuy_cooldown_min=0))
+    assert res.reentry_skipped == 0 and len(res.trips) == 3

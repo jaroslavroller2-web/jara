@@ -35,12 +35,18 @@ class Config:
     catchup_max_pages: int = 8  # po výpadku dočíst nejvýš tolik stránek po 100 transakcích na tradera
     trader_reconcile_min: float = 5.0  # jak často ověřit, že trader naše tokeny ještě drží (jen Helius), 0 = vypnuto
     sell_on_leader_exit: bool = True  # trader token nedrží, ale prodej jsme neviděli: prodat stejný podíl (false = jen hlásit)
+    # Peněženka tradera dostává víc podpisů za minutu (cizí transakce) = „zahlcená“: nákupy od něj
+    # nekopírovat a jeho transakce nestahovat, ať nezdrží ostatní tradery. 0 = vypnuto
+    flood_max_sig_per_min: float = 600.0
 
     # Velikost a filtry nákupů
     position_pct: float = 5.0  # nákup = tolik % aktuálního kapitálu (volné SOL + v pozicích), 0 = pevně buy_amount_sol
     buy_amount_sol: float = 0.1  # strop jednoho nákupu (při position_pct 0 pevná částka)
     min_buy_sol: float = 0.03  # menší nákup nedělat – poplatky (~0.002 SOL za nákup+prodej) by sežraly zisk
-    min_trader_buy_sol: float = 0.5
+    min_trader_buy_sol: float = 0.5  # u nákupů za USDC/USDT se přepočítá cenou SOL
+    copy_first_buy_only: bool = True  # kopírovat jen první nákup tradera v tokenu, ne jeho dokupy
+    first_buy_pre_tolerance_pct: float = 5.0  # trader už držel víc než tolik % nákupu = dokup
+    trader_reentry_block_min: float = 30.0  # návrat tradera do tokenu, který celý prodal, tolik min nekopírovat, 0 = vypnuto
     max_copy_delay_sec: float = 60.0
     max_price_impact_pct: float = 25.0
     max_entry_premium_pct: float = 30.0  # o kolik % dráž než trader ještě kupovat
@@ -189,6 +195,13 @@ def load_config(path: str | Path = "config.yaml") -> Config:
         raise SystemExit("rpc_daily_budget nesmí být záporné (0 = vypnuto)")
     if cfg.catchup_max_pages < 1:
         raise SystemExit("catchup_max_pages musí být aspoň 1")
+    if cfg.flood_max_sig_per_min != 0 and cfg.flood_max_sig_per_min < 60:
+        raise SystemExit("flood_max_sig_per_min musí být 0 (vypnuto) nebo aspoň 60 – menší práh by za "
+                         "zahlcenou označil i tradera, který jen rychle obchoduje")
+    if not 0 <= cfg.first_buy_pre_tolerance_pct <= 100:
+        raise SystemExit("first_buy_pre_tolerance_pct musí být 0–100")
+    if cfg.trader_reentry_block_min < 0:
+        raise SystemExit("trader_reentry_block_min nesmí být záporné (0 = vypnuto)")
     if cfg.max_clock_skew_sec != 0 and cfg.max_clock_skew_sec < 10:
         raise SystemExit("max_clock_skew_sec musí být 0 (vypnuto) nebo aspoň 10 – čas posledního bloku "
                          "je o 1–2 s pozadu, menší práh by hlásil planě")

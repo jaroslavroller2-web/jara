@@ -1,7 +1,8 @@
 # Copytrader – kopírování memecoin traderů (Kimchi, Orangie…)
 
 Bot sleduje Solana peněženky vybraných traderů. Jakmile trader nakoupí memecoin,
-pošle ti oznámení a obchod zkopíruje částkou podle velikosti účtu (výchozí 5 %). Když trader prodá,
+pošle ti oznámení a obchod zkopíruje částkou podle velikosti účtu (výchozí 5 %). Kopíruje jen jeho
+první nákup v tokenu, dokupy ne (`copy_first_buy_only`). Když trader prodá,
 bot prodá stejný podíl své pozice: 50 % → 50 %, všechno → všechno.
 
 **Výchozí režim je papírový (`mode: paper`).** Bot nic skutečně nekupuje, jen simuluje
@@ -121,7 +122,9 @@ koupit d sekund po jeho nákupu a prodat d sekund po jeho prodejích (medián pr
 cena starší než d + 30 s se nepoužije a obchod je „nedostupné“). Kopie kupuje jen jednou jako
 bot (dokupy tradera ne), prodává stejné podíly jako on, platí `paper_tx_cost_sol` za transakci
 a přeskočí nákupy dražší o víc než `max_entry_premium_pct`. Jako bot přeskočí každý nákup pod
-`min_trader_buy_sol` (kopie pak vstoupí až u prvního většího dokupu) a nákup tokenu, který
+`min_trader_buy_sol` (jen nákupy za SOL), dokup tradera při `copy_first_buy_only` („jen dokupy“ –
+s `copy_first_buy_only: false` kopie vstoupí až u prvního většího dokupu), návrat tradera do tokenu
+do `trader_reentry_block_min` po jeho prodeji a nákup tokenu, který
 kopie prodala před méně než `rebuy_cooldown_min` („blokováno cooldownem“). Výnos tradera se
 pro srovnání počítá taky jen z nákupu, který kopie zkopírovala. Výpis ukáže:
 - jak cena vyletí 5/15/30 s po jeho nákupu (dav kopírovačů),
@@ -275,7 +278,7 @@ Další pojistky stavu:
 
 | trader | adresa | stav |
 |---|---|---|
-| euris | `DfMxre4cKmvogbLrPigxmibVTTQDuzjdXojWzjCXXhzj` | ✅ z kolscan.io, obchoduje přímo, bot jeho obchody vidí. ~6 nákupů denně, medián 0,26 SOL, drží typicky 5 min |
+| euris | `DfMxre4cKmvogbLrPigxmibVTTQDuzjdXojWzjCXXhzj` | ✅ z kolscan.io, obchoduje přímo, bot jeho obchody vidí. ~6 nákupů denně, medián 0,26 SOL, drží typicky 5 min. Do 10. 12. bot přehlížel jeho nákupy, ke kterým terminál přidal 1 jednotku tokenu xStock (opraveno). Kopírovat jen papírově, viz [TRADERS.md](TRADERS.md) |
 | orangie | `83b2LMf12aLec92kur3duRA8VvUkLaXUtML31aCcZNCM` | ✅ FOMO peněženka z fomowalletfinder.com (verified). Sám podepisuje, obchoduje v USDC. Kolscan adresa `DuQab…` sama neobchoduje |
 | kimchi | `Gs5FHwYLrDBmCmiv5VhBLCvyiBmBYfcPedZDqR88GYeX` | ❌ na kolscan.io není, adresa jen z článku BTCC. Drží ~668 SOL, sama nepodepisuje – stejný vzor jako Orangie. Vypnuto |
 
@@ -331,7 +334,7 @@ porovnat, jestli tokeny s větším hypem dopadají líp.
 ### Traderi přes FOMO
 
 Obchody v appce FOMO vypadají na blockchainu jinak než běžné obchody:
-- transakci podepisuje a platí server FOMO (`FHpcNSe6tb2n15bAdq4BkeYWGyZKFD7yLYrH92ng7wCT`);
+- transakci podepisuje a platí server FOMO (`FHpcNSe6tb2n15bAdq4BkeYWGyZKFD7yLYrH92ng7wCT`). Plátce se ale mění: u Orangieho vlastních obchodů 10. 12. podepisoval on sám a poplatek platila adresa `AgmLJBMD…`;
 - tokeny drží samostatná peněženka uživatele v appce;
 - platí se v USDC, ne v SOL.
 
@@ -350,6 +353,8 @@ Nalezenou adresu ověř příkazem `inspect` a přidej do `config.yaml`.
 ### Jak Orangie vstupuje a vystupuje (on-chain, 8.–9. 12. 2026)
 
 Celá studie (jeho vlastní slova, rizika, obvinění, lekce pro bota): [ORANGIE.md](ORANGIE.md).
+Studie dalších známých traderů (Cented, Cupsey, Gake, Ansem, Euris, Kimchi) – kdo sám obchoduje,
+kdo jde kopírovat a co z toho bot dělá: [TRADERS.md](TRADERS.md).
 
 Okno ~29 hodin (víc historie veřejné RPC nedrží), 34 transakcí:
 
@@ -460,7 +465,10 @@ nastav `paper_fill_delay_sec` podle mediánu `fill_delay_s` z live řádků den�
 | `position_pct` | velikost nákupu jako % aktuálního účtu (volné SOL + vložené v pozicích), výchozí 5. Viz [Velikost pozic](#velikost-pozic-kolik-dát-do-jednoho-obchodu). 0 = pevně `buy_amount_sol` |
 | `buy_amount_sol` | strop jednoho nákupu (výchozí 0.1 SOL); při `position_pct: 0` pevná částka |
 | `min_buy_sol` | menší nákup bot neudělá (výchozí 0.03 SOL): poplatky za nákup a prodej (~0.002 SOL) by z něj sežraly přes 5 % |
-| `min_trader_buy_sol` | kopírovat jen nákupy, kde trader dal aspoň tolik (odfiltruje jeho "testovací" mini nákupy) |
+| `min_trader_buy_sol` | kopírovat jen nákupy, kde trader dal aspoň tolik (odfiltruje jeho "testovací" mini nákupy). Nákup za USDC/USDT se přepočítá aktuální cenou SOL (když ji Jupiter nedá, nákup projde) |
+| `copy_first_buy_only` | `true` (výchozí): kopírovat jen první nákup tradera v tokenu. Když trader token už držel (víc než `first_buy_pre_tolerance_pct` z toho, co teď kupuje), je to dokup a bot ho nekopíruje („⏭️ … trader token už držel – dokupuje, kopíruji jen jeho první nákup“). Platí i tehdy, když bot první nákup zmeškal nebo přeskočil (malý pod `min_trader_buy_sol`, přirážka, limit pozic): pozdější dokup je dražší a přirážka by se měřila k němu. Důvod a slabá místa důkazu: [TRADERS.md](TRADERS.md). `false` = jako dřív, kopírovat první nákup, který projde filtry |
+| `first_buy_pre_tolerance_pct` | kolik % z nového nákupu smí trader držet předem, aby to byl pořád „první nákup“ (výchozí 5: zbytky a prach dokupem nejsou) |
+| `trader_reentry_block_min` | trader token celý prodal (aspoň 99 %) a do tolika minut (výchozí 30) ho kupuje znovu = návrat nekopírovat („⏭️ … trader token celý prodal před N min a vrací se“). Hlídá se i u tokenů, které bot nekopíroval; po restartu platí dál (`state.json`). Opírá se o jediný pozorovaný případ (Cented, MAXX v [TRADERS.md](TRADERS.md)). Doplňuje `rebuy_cooldown_min`, který blokuje token, který jsme prodali my. 0 = vypnuto |
 | `max_copy_delay_sec` | starší obchod už nekopírovat, cena mezitím mohla vyletět |
 | `max_price_impact_pct` | nekupovat, když by náš nákup moc pohnul cenou (mrtvá likvidita) |
 | `max_entry_premium_pct` | nekupovat, když je cena už o víc % výš, než za kolik koupil trader (zbytek jeho růstu už je pryč). U traderů platících USDC se přepočítá přes cenu SOL |
@@ -477,6 +485,7 @@ nastav `paper_fill_delay_sec` podle mediánu `fill_delay_s` z live řádků den�
 | `max_hold_hours` | pozici starší než tolik hodin (výchozí 72) prodat |
 | `write_off_hours` | když Jupiter token vůbec neprodá (po rugu nemá kam), bot to zkouší s rostoucí prodlevou (1 min … 1 h) a ozve se jen jednou. Po tolika hodinách (výchozí 24) pozici odepíše jako ztrátu, ať neblokuje limity. Tokeny zůstanou v peněžence |
 | `catchup_max_pages` | po výpadku (spánek Macu, restart, nasazení) bot dočte všechny nové transakce tradera po stránkách po 100, nejvýš tolik stránek (výchozí 8 = 800 transakcí). Staré transakce traderů, od kterých nic nedržíme, ani nestahuje (na kopii nákupu je pozdě). Když je jich víc, ozve se a hned ověří zůstatek tradera (`trader_reconcile_min`, jen s Helius RPC). Když to nejde (veřejné RPC, `trader_reconcile_min: 0`), napíše, které pozice máš zkontrolovat ručně |
+| `flood_max_sig_per_min` | když peněženka tradera dostává víc podpisů za minutu (výchozí 600; posuzuje se až od 20 nových podpisů), nebo dvakrát za sebou víc nových transakcí, než `catchup_max_pages` dočte, je „zahlcená“ cizími transakcemi (u Centeda ~22 až ~109 za sekundu, viz [TRADERS.md](TRADERS.md)). Bot pak jeho transakce nestahuje (každá je dotaz na RPC a zdržela by kopírování ostatních traderů), jen posouvá kurzor, a jeho nákupy nekopíruje. Jeho prodeje tím nevidí: pozice od něj chrání kontrola zůstatku (`trader_reconcile_min`) každých 30 s místo pár minut – jen s Helius RPC – a stop-loss, take-profit a `max_hold_hours`. Oznámí „🌊 … peněženku zahlcují cizí transakce“ a až je provoz 10 min pod polovinou prahu, „✅ … zahlcení skončilo“. `status` ho ukáže jako ZAHLCENÝ. Websocket kvůli němu bota dál budí (nejvýš 2× za sekundu) a každé probuzení stojí dotazy na RPC – když zahlcení trvá, tradera vypni (`enabled: false`). 0 = vypnuto |
 | `trader_reconcile_min` | jednou za tolik minut (výchozí 5) a hned po výpadku bot ověří na chainu, kolik tokenu trader ještě drží. Když drží nejvýš 10 % toho, co podle jeho posledního obchodu měl, prodá vše; když mu ubylo aspoň 25 %, prodá stejný podíl (když prodej selže, zkusí ho znovu při další kontrole). Zachytí prodej v jiné peněžence, přesun tokenů nebo prodej, který proběhl, když bot neběžel. Počet je ve `status` ve sloupci „zmešk.“. Funguje jen s Helius RPC – veřejné RPC tenhle dotaz odmítá, kontrola pak spí (v logu jednou „potřebuje Helius RPC“). 0 = vypnuto |
 | `sell_on_leader_exit` | `true` (výchozí): při zmeškaném odchodu tradera (viz `trader_reconcile_min`) prodat stejný podíl. `false`: jen ohlásit, prodej nechat na tobě |
 | `use_websocket` | obchod tradera zachytit hned přes websocket (~0.5 s), ne až při další kontrole. Funguje jen s RPC, které zprávy opravdu posílá (Helius). Veřejné publicnode odběr nepotvrdí – pak bot jede dotazováním každé 2 s a napíše to do logu |
@@ -518,6 +527,8 @@ nastav `paper_fill_delay_sec` podle mediánu `fill_delay_s` z live řádků den�
 | pojistka celého účtu, heartbeat, vrácení nájmu token účtů | ano, `max_drawdown_pct`, `heartbeat_hours`, `close_token_accounts` |
 | hlídání provozu: dead-man's switch, watchdog, uptime | ano, `HEALTHCHECK_URL` (healthchecks.io zdarma), systemd watchdog, `state/outages.csv`, `state/uptime.json` |
 | nekupovat znovu po prodeji, odhalit tradera, který prodává do kopírovačů | ano, `rebuy_cooldown_min`, `max_quick_dumps` |
+| kopírovat jen první nákup, ne dokupy a návrat tradera | ano, `copy_first_buy_only`, `trader_reentry_block_min` |
+| zahlcená peněženka nezdrží ostatní tradery | ano, `flood_max_sig_per_min` |
 | sociální signály z X | ano: odkaz na hledání v každém oznámení zdarma; s `X_BEARER_TOKEN` po nákupu i počet příspěvků, reakcí a autorů (~0,05 $ za kontrolu) |
 | žebříček traderů (Kolscan, GMGN) | ručně: vybereš na webu, přidáš `add-trader` (Kolscan automatizaci zakazuje) |
 | Geyser/gRPC stream, vlastní node, co-location | ne: stovky $ měsíčně, pro malý kapitál se nevyplatí |
@@ -554,8 +565,8 @@ Doporučená pravidla odtud:
   S Helius RPC navíc každých 5 min ověří, že trader token pořád drží (`trader_reconcile_min`),
   a tak chytí i prodej, který proběhl, když bot neběžel. S veřejným RPC tahle kontrola nejde –
   kontroluj `status` a staré pozice prodej ručně.
-- **Trader prodávající za USDC:** prodej se zkopíruje (bot prodá za SOL), ale filtr
-  `min_trader_buy_sol` platí jen pro nákupy za SOL.
+- **Trader prodávající za USDC:** prodej se zkopíruje (bot prodá za SOL); filtr
+  `min_trader_buy_sol` přepočítá jeho nákup aktuální cenou SOL.
 - **Rug pully:** token může jít během vteřin na nulu a trader to nemusí stihnout taky.
 - Na sledování 2–5 traderů stačí Helius zdarma: když websocket doručuje, bot se na peněženky
   ptá jen každých `ws_poll_interval_sec` (20 s). Kolik dotazů za den spotřebuje, ukazuje

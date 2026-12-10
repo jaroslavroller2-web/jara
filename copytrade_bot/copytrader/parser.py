@@ -18,6 +18,10 @@ LAMPORTS_PER_SOL = 1_000_000_000
 MIN_SOL_CHANGE_LAMPORTS = 1_000_000  # 0.001 SOL
 # Vrácený rent za zavřený token účet (~0.002 SOL) je menší než tohle.
 RENT_LIKE_LAMPORTS = 10_000_000  # 0.01 SOL
+# Když se v transakci pohne víc tokenů, změny do tolika surových jednotek jsou „prach“ a
+# nepočítají se: terminály některých traderů ke každému nákupu přidají 1 jednotku jiného
+# tokenu (např. tokenizovanou akcii xStock) a parser by pak obchod neviděl (token↔token).
+DUST_RAW_MAX = 1000
 
 # Programy launchpadů, kde token obchoduje proti „bonding curve“ (ještě nemá pool).
 BONDING_CURVE_PROGRAMS = {
@@ -46,6 +50,7 @@ class SwapSignal:
     trader_balance_after: int | None = None  # kolik tokenu trader držel po transakci (surové jednotky)
     outflow: bool = False  # tokeny odešly bez platby (převod jinam, výměna za jiný token, pálení)
     fee_lamports: int | None = None  # poplatek transakce (základ + priority fee), když ho peněženka platila
+    trader_pre_raw: int = 0  # kolik tokenu trader držel před transakcí (surové jednotky); >0 u nákupu = dokup
 
     @property
     def sol_amount(self) -> float | None:
@@ -125,6 +130,8 @@ def parse_swap(tx: dict, wallet: str, signature: str | None = None) -> SwapSigna
     sol_before = (meta["preBalances"][idx] + pre.get(WSOL_MINT, (0, 9))[0]) / LAMPORTS_PER_SOL
     stable_before = sum(a / 10**d for m, (a, d) in pre.items() if m in STABLE_MINTS)
     stable_deltas = {m: token_deltas.pop(m) for m in list(token_deltas) if m in STABLE_MINTS}
+    if len(token_deltas) > 1:  # prach jiného tokenu vedle skutečného obchodu nepočítat
+        token_deltas = {m: v for m, v in token_deltas.items() if abs(v[0]) > DUST_RAW_MAX}
     if len(token_deltas) != 1:
         return None  # žádný token, nebo token↔token swap – nekopírujeme
     mint, (delta, pre_amt, decimals) = next(iter(token_deltas.items()))
@@ -155,6 +162,7 @@ def parse_swap(tx: dict, wallet: str, signature: str | None = None) -> SwapSigna
         cash_before=sol_before if quote == "SOL" else stable_before,
         trader_balance_after=post.get(mint, (0, decimals))[0],
         fee_lamports=int(meta.get("fee", 0)) if idx == 0 else None,
+        trader_pre_raw=pre_amt,
     )
     if delta > 0 and quote_delta < 0:
         return SwapSignal(side="buy", token_amount_raw=delta, quote_amount=-quote_delta, **common)

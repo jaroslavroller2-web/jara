@@ -10,12 +10,16 @@ use_websocket: true           # obchod tradera zachytit hned (~0.5 s) místo če
 ws_poll_interval_sec: 20      # websocket prokazatelně doručuje (Helius) = záložní kontrola peněženek jen každých 20 s, šetří kvótu RPC (max 60, 0 = vždy poll_interval_sec)
 rpc_daily_budget: 80000       # víc RPC dotazů za den = upozornění v „💓 Bot běží“ a ve status (nastav podle kvóty svého RPC / 30). 0 = vypnuto
 catchup_max_pages: 8          # po výpadku (spánek Macu, restart) dočíst až 8 × 100 transakcí na tradera, ať žádný prodej nepropadne
+flood_max_sig_per_min: 600    # peněženku tradera zahlcují cizí transakce (víc podpisů za minutu) = jeho nákupy nekopírovat a transakce nestahovat, ať nezdrží ostatní tradery. 0 = vypnuto
 
 # --- Nákupy ---
 position_pct: 5               # každý nákup = 5 % aktuálního účtu (1 SOL účet -> 0.05 SOL). Po ztrátách se sám zmenší. 0 = pevně buy_amount_sol
 buy_amount_sol: 0.1           # strop jednoho nákupu (i když účet vyroste). Při position_pct 0 pevná částka
 min_buy_sol: 0.03             # menší nákup nedělat – poplatky by sežraly zisk (účet pod ~0.6 SOL = bot nekupuje)
-min_trader_buy_sol: 0.5       # kopírovat jen nákupy, kde trader dal aspoň tolik SOL (filtruje "testovací" mini nákupy)
+min_trader_buy_sol: 0.5       # kopírovat jen nákupy, kde trader dal aspoň tolik SOL (filtruje "testovací" mini nákupy; USDC se přepočítá cenou SOL)
+copy_first_buy_only: true     # kopírovat jen první nákup tradera v tokenu – jeho dokupy (token už držel) ne
+first_buy_pre_tolerance_pct: 5  # trader už před nákupem držel víc než 5 % toho, co teď koupil = dokup
+trader_reentry_block_min: 30  # trader token celý prodal a do 30 min ho kupuje znovu = návrat nekopírovat. 0 = vypnuto
 max_copy_delay_sec: 60        # starší obchod už nekopírovat (cena mezitím mohla vyletět)
 max_price_impact_pct: 25      # nekupovat, když by náš nákup pohnul cenou víc než o tolik %
 max_entry_premium_pct: 30     # nekupovat, když je cena už o víc než tolik % výš, než za kolik koupil trader

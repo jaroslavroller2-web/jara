@@ -136,6 +136,8 @@ def print_scorecard(cfg, state) -> None:
         enabled = next((t.enabled for t in cfg.traders if t.name == name), False)
         status = ("POZASTAVEN: " + state.paused_traders[name]) if name in state.paused_traders else (
             "sleduji" if enabled else "vypnutý v configu")
+        if enabled and name in state.flooded_traders:
+            status += " – ZAHLCENÝ cizími transakcemi, nákupy nekopíruji"
         print(f"{name:<12}{s_copied:>7}{s_skipped:>9}{s_closed:>8}{win:>8}{pnl:>+10.4f}{dumps:>8}{missed:>8}  {status}")
 
 

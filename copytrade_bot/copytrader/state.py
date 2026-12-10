@@ -110,6 +110,12 @@ class State:
     # Podpisy nákupů tradera u pozic uzavřených za posledních 24 h (podpis -> kdy) – pro odhalení
     # dvojitého nákupu na stejný signál.
     recent_entry_sigs: dict[str, float] = field(default_factory=dict)
+    # Tradeři se zahlcenou peněženkou (jméno -> {"since": kdy, "rate": podpisů/min}): nákupy od
+    # nich nekopírujeme a jejich transakce nestahujeme, dokud zahlcení neskončí.
+    flooded_traders: dict[str, dict] = field(default_factory=dict)
+    # Kdy trader celý token prodal ("trader:mint" -> čas) – jeho návrat do trader_reentry_block_min
+    # se nekopíruje.
+    trader_exits: dict[str, float] = field(default_factory=dict)
     # Neukládá se: state.json byl poškozený a načetla se záloha – bot to po startu jednou oznámí.
     recovery_note: str = field(default="", compare=False)
     _rotate_backup: bool = field(default=True, repr=False, compare=False)
@@ -188,6 +194,8 @@ class State:
             clean_shutdown=bool(raw.get("clean_shutdown", False)),
             duplicates=int(raw.get("duplicates", 0) or 0),
             recent_entry_sigs=raw.get("recent_entry_sigs") or {},
+            flooded_traders=raw.get("flooded_traders") or {},
+            trader_exits=raw.get("trader_exits") or {},
         )
 
     def save(self) -> None:
@@ -215,6 +223,8 @@ class State:
                 "clean_shutdown": self.clean_shutdown,
                 "duplicates": self.duplicates,
                 "recent_entry_sigs": self.recent_entry_sigs,
+                "flooded_traders": self.flooded_traders,
+                "trader_exits": self.trader_exits,
             },
             indent=2,
         )

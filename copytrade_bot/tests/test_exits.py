@@ -50,6 +50,8 @@ class Rpc(FakeRpc):
 
 
 def setup(tmp_path, **cfg):
+    """Testy stránkování dávají desítkám podpisů stejný blockTime – to by byla záplava
+    (flood_max_sig_per_min), proto ji vypínají; zahlcení má vlastní testy (test_traders.py)."""
     bot, old, state, jup, notes = make_bot(tmp_path, **cfg)
     rpc = Rpc(old.history)
     bot.rpc = rpc
@@ -83,7 +85,7 @@ def later(bot, seconds=300):
 
 def test_catch_up_reads_all_pages_oldest_first(tmp_path, monkeypatch):
     monkeypatch.setattr(botmod, "SIGNATURE_PAGE", 25)
-    bot, rpc, state, _, notes = setup(tmp_path)
+    bot, rpc, state, _, notes = setup(tmp_path, flood_max_sig_per_min=0)
     sigs = [f"n{i:02d}" for i in range(60)]
     for s in sigs:
         rpc.add(noise_tx(s))
@@ -103,7 +105,7 @@ def test_catch_up_uses_large_pages_by_default(tmp_path):
 
 def test_page_cap_notifies_and_reconciles(tmp_path, monkeypatch):
     monkeypatch.setattr(botmod, "SIGNATURE_PAGE", 25)
-    bot, rpc, state, _, notes = setup(tmp_path, catchup_max_pages=2)
+    bot, rpc, state, _, notes = setup(tmp_path, catchup_max_pages=2, flood_max_sig_per_min=0)
     copy_buy(bot, rpc, state)
     later(bot)
     for i in range(60):
@@ -489,7 +491,7 @@ def test_partial_reconcile_unexpected_error_keeps_baseline(tmp_path):
 
 def test_page_cap_on_public_rpc_asks_for_manual_check(tmp_path, monkeypatch):
     monkeypatch.setattr(botmod, "SIGNATURE_PAGE", 25)
-    bot, rpc, state, _, notes = setup(tmp_path, catchup_max_pages=2)
+    bot, rpc, state, _, notes = setup(tmp_path, catchup_max_pages=2, flood_max_sig_per_min=0)
     copy_buy(bot, rpc, state)
     later(bot)
     for i in range(60):
@@ -502,7 +504,7 @@ def test_page_cap_on_public_rpc_asks_for_manual_check(tmp_path, monkeypatch):
 
 def test_page_cap_with_reconcile_off_does_not_promise_check(tmp_path, monkeypatch):
     monkeypatch.setattr(botmod, "SIGNATURE_PAGE", 25)
-    bot, rpc, state, _, notes = setup(tmp_path, catchup_max_pages=2, trader_reconcile_min=0)
+    bot, rpc, state, _, notes = setup(tmp_path, catchup_max_pages=2, trader_reconcile_min=0, flood_max_sig_per_min=0)
     copy_buy(bot, rpc, state)
     later(bot)
     for i in range(60):
