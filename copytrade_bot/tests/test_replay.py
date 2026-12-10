@@ -3,7 +3,7 @@ import pytest
 
 from copytrader.config import Config
 from copytrader.replay import (
-    OK, PREMIUM, UNAVAILABLE, CachedRpc, CopyResult, TripReplay, bootstrap_ci, delay_stats,
+    STALE_SEC as STALE, OK, PREMIUM, UNAVAILABLE, CachedRpc, CopyResult, TripReplay, bootstrap_ci, delay_stats,
     format_replay, is_public_rpc, mirrored_return_pct, parse_delays, replay_trader, tx_sol_usd, verdict,
 )
 from copytrader.riskstats import risk_profile
@@ -375,3 +375,114 @@ def test_rpc_ignoring_foreign_before_falls_back(tmp_path):
 
     res, _ = run(NoForeignBefore(basic_chain()), tmp_path)
     assert res.trips[0].copies[5].status == OK
+
+
+# --- pravidla bota: rebuy_cooldown_min a min_trader_buy_sol u každého nákupu ---
+
+
+def rounds_chain(n, gap):
+    """Trader n× koupí a prodá stejný token, kola začínají `gap` s po sobě."""
+    txs = []
+    tok = price_tokens(1.0, 1e-6)
+    for r in range(n):
+        t = T0 + r * gap
+        txs.append(swap(f"tb{r}", t, WALLET, "buy", 1.0, tok))
+        txs += [swap(f"m{r}{i}", t + 6 + i, f"B{r}{i}", "buy", 1.0, price_tokens(1.0, 1.1e-6)) for i in range(3)]
+        txs.append(swap(f"ts{r}", t + 600, WALLET, "sell", 2.0, tok, user_pre=tok))
+        txs += [swap(f"x{r}{i}", t + 606 + i, f"S{r}{i}", "sell", 1.0, price_tokens(1.0, 2e-6), user_pre=10**12)
+                for i in range(3)]
+    return txs
+
+
+def test_rebuy_within_cooldown_not_replayed(tmp_path):
+    # kola po 20 min: další nákup přijde 10 min po jeho prodeji – bot ho kvůli cooldownu nekoupí
+    res, crpc = run(Chain(rounds_chain(3, 1200)), tmp_path, conf=cfg(rebuy_cooldown_min=240))
+    assert res.closed == 3 and res.cooldown_skipped == 2
+    assert [t.buy_sig for t in res.trips] == ["tb0"]
+    assert res.trips[0].copies[5].status == OK
+    assert "2× blokováno cooldownem" in format_replay("t", res, 1.0)
+
+
+def test_rebuy_after_cooldown_or_cooldown_off_is_replayed(tmp_path):
+    # kola po 5 h (prodej + 4 h 50 min): cooldown 240 min už vypršel
+    res, _ = run(Chain(rounds_chain(3, 5 * 3600)), tmp_path, conf=cfg(rebuy_cooldown_min=240))
+    assert res.cooldown_skipped == 0 and len(res.trips) == 3
+    res, _ = run(Chain(rounds_chain(3, 1200)), tmp_path / "b", conf=cfg(rebuy_cooldown_min=0))
+    assert res.cooldown_skipped == 0 and len(res.trips) == 3
+
+
+def test_min_trader_buy_applies_per_buy(tmp_path):
+    # první nákup 0,2 SOL (bot přeskočí), dokup 2 SOL o 30 s později (bot zkopíruje)
+    tok1, tok2 = price_tokens(0.2, 1e-6), price_tokens(2.0, 1.1e-6)
+    txs = [swap("tb", T0, WALLET, "buy", 0.2, tok1),
+           swap("add", T0 + 30, WALLET, "buy", 2.0, tok2, user_pre=tok1)]
+    txs += [swap(f"m{i}", T0 + 36 + i, f"B{i}", "buy", 1.0, price_tokens(1.0, 1.2e-6)) for i in range(3)]
+    total = tok1 + tok2
+    txs.append(swap("ts", T0 + 600, WALLET, "sell", 2.2e-6 * total / 10**DEC, total, user_pre=total))
+    txs += [swap(f"x{i}", T0 + 606 + i, f"S{i}", "sell", 1.0, price_tokens(1.0, 2.2e-6), user_pre=10**12)
+            for i in range(3)]
+    res, _ = run(Chain(txs), tmp_path, conf=cfg(min_trader_buy_sol=0.5))
+    assert res.small_skipped == 0 and len(res.trips) == 1
+    t = res.trips[0]
+    assert t.buy_sig == "add"
+    # výnos tradera i prémie kopie se měří od nákupu, který bot zkopíruje (1,1e-6), ne od 0,2 SOL za 1e-6
+    assert t.trader_pct == pytest.approx(100, rel=1e-3)
+    assert t.copies[5].status == OK
+    assert t.copies[5].premium_pct == pytest.approx((1.2 / 1.1 - 1) * 100, rel=1e-3)
+    assert t.copies[5].return_pct == pytest.approx((2.2 / 1.2 - 1) * 100, rel=1e-3)
+
+
+def test_sells_before_copied_buy_are_ignored(tmp_path):
+    # malý nákup, jeho částečný prodej (bot nic nedrží), velký nákup, prodej všeho
+    tok1, tok2 = price_tokens(0.2, 1e-6), price_tokens(2.0, 1e-6)
+    txs = [swap("tb", T0, WALLET, "buy", 0.2, tok1),
+           swap("half", T0 + 20, WALLET, "sell", 0.1, tok1 // 2, user_pre=tok1),
+           swap("add", T0 + 40, WALLET, "buy", 2.0, tok2, user_pre=tok1 - tok1 // 2)]
+    txs += [swap(f"m{i}", T0 + 46 + i, f"B{i}", "buy", 1.0, price_tokens(1.0, 1e-6)) for i in range(3)]
+    rest = tok1 - tok1 // 2 + tok2
+    txs.append(swap("ts", T0 + 600, WALLET, "sell", 3e-6 * rest / 10**DEC, rest, user_pre=rest))
+    txs += [swap(f"x{i}", T0 + 606 + i, f"S{i}", "sell", 1.0, price_tokens(1.0, 3e-6), user_pre=10**12)
+            for i in range(3)]
+    res, _ = run(Chain(txs), tmp_path, conf=cfg(min_trader_buy_sol=0.5))
+    t = res.trips[0]
+    assert t.buy_sig == "add" and t.sells == 1
+    assert t.trader_pct == pytest.approx(200, rel=1e-3)
+    assert t.copies[5].return_pct == pytest.approx(200, rel=1e-3)
+
+
+# --- cena starší než d + 30 s se nepoužije (vstup i výstup) ---
+
+
+def test_stale_entry_price_beyond_cap_is_unavailable(tmp_path):
+    # v <+5, +35 s> nikdo nekoupil, nákupy až v +50 s (cena 3x) a v +61 s
+    tok = price_tokens(1.0, 1e-6)
+    txs = [swap("tb", T0, WALLET, "buy", 1.0, tok)]
+    txs += [swap(f"late{i}", T0 + 50 + i, f"L{i}", "buy", 1.0, price_tokens(1.0, 3e-6)) for i in range(3)]
+    txs += [swap(f"m{i}", T0 + 61 + i, f"B{i}", "buy", 1.0, price_tokens(1.0, 1.1e-6)) for i in range(3)]
+    txs.append(swap("ts", T0 + 600, WALLET, "sell", 2.0, tok, user_pre=tok))
+    txs += [swap(f"x{i}", T0 + 661 + i, f"S{i}", "sell", 1.0, price_tokens(1.0, 2e-6), user_pre=10**12)
+            for i in range(3)]
+    res, _ = run(Chain(txs), tmp_path, delays=(5, 60))
+    t = res.trips[0]
+    assert t.copies[5].status == UNAVAILABLE  # 45 s stará cena z +50 s se nepoužije
+    assert t.copies[60].status == OK
+    assert t.copies[60].premium_pct == pytest.approx(10, abs=0.1)
+
+
+def test_stale_exit_price_beyond_cap_is_unavailable(tmp_path):
+    # vstup pro 5 i 60 s je k dispozici; prodeje cizích až prodej + 36 s (pro 5 s pozdě) a + 61 s
+    tok = price_tokens(1.0, 1e-6)
+    ts = T0 + 600
+    txs = [swap("tb", T0, WALLET, "buy", 1.0, tok)]
+    txs += [swap(f"m{i}", T0 + 6 + i, f"B{i}", "buy", 1.0, price_tokens(1.0, 1.1e-6)) for i in range(3)]
+    txs += [swap(f"n{i}", T0 + 61 + i, f"C{i}", "buy", 1.0, price_tokens(1.0, 1.1e-6)) for i in range(3)]
+    txs.append(swap("ts", ts, WALLET, "sell", 2.0, tok, user_pre=tok))
+    txs += [swap(f"x{i}", ts + 5 + STALE + 1 + i, f"S{i}", "sell", 1.0, price_tokens(1.0, 2e-6), user_pre=10**12)
+            for i in range(3)]
+    txs += [swap(f"y{i}", ts + 61 + i, f"R{i}", "sell", 1.0, price_tokens(1.0, 2.2e-6), user_pre=10**12)
+            for i in range(3)]
+    res, _ = run(Chain(txs), tmp_path, delays=(5, 60))
+    t = res.trips[0]
+    assert t.copies[5].status == UNAVAILABLE
+    assert t.copies[60].status == OK
+    assert t.copies[60].return_pct == pytest.approx((2.2 / 1.1 - 1) * 100, rel=1e-3)

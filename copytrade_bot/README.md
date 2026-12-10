@@ -117,8 +117,10 @@ Pro každý uzavřený obchod tradera se z cizích swapů ve stejném poolu zjis
 koupit d sekund po jeho nákupu a prodat d sekund po jeho prodejích (medián prvních 3 swapů;
 cena starší než d + 30 s se nepoužije a obchod je „nedostupné“). Kopie kupuje jen jednou jako
 bot (dokupy tradera ne), prodává stejné podíly jako on, platí `paper_tx_cost_sol` za transakci
-a přeskočí nákupy dražší o víc než `max_entry_premium_pct`. Výnos tradera se pro srovnání
-počítá taky jen z jeho prvního nákupu. Výpis ukáže:
+a přeskočí nákupy dražší o víc než `max_entry_premium_pct`. Jako bot přeskočí každý nákup pod
+`min_trader_buy_sol` (kopie pak vstoupí až u prvního většího dokupu) a nákup tokenu, který
+kopie prodala před méně než `rebuy_cooldown_min` („blokováno cooldownem“). Výnos tradera se
+pro srovnání počítá taky jen z nákupu, který kopie zkopírovala. Výpis ukáže:
 - jak cena vyletí 5/15/30 s po jeho nákupu (dav kopírovačů),
 - pro každé zpoždění: Ø výnos tradera a kopie, medián kopie, 95% interval spolehlivosti
   (bootstrap), kolik % jeho výnosu kopie udrží, výsledek bez nejlepšího obchodu,

@@ -2,8 +2,13 @@
 
 Pro každý uzavřený obchod tradera (první nákup → jeho prodeje) se z cizích swapů ve
 stejném poolu zjistí, za kolik se dalo koupit d sekund po jeho nákupu a prodat d sekund
-po každém jeho prodeji. Kopie dělá to co bot: koupí jen jednou (první nákup tradera),
-prodává stejné podíly jako on a platí pevný poplatek za transakce.
+po každém jeho prodeji. Kopie dělá to co bot: koupí jen jednou (první nákup tradera, který
+bot pustí), prodává stejné podíly jako on a platí pevný poplatek za transakce.
+
+- Pravidla bota pro nákup: min_trader_buy_sol platí pro každý nákup zvlášť (malý první
+  nákup bot přeskočí, větší dokup zkopíruje) a rebuy_cooldown_min – nákup tokenu, který
+  kopie prodala před méně než rebuy_cooldown_min, se nekopíruje (konec kopie = poslední
+  prodej tradera v tom obchodu).
 
 - Pool: token účet, ze kterého v jeho nákupu odešly tokeny (vault poolu / bonding curve).
   Pro prodej se bere vault z transakce prodeje – token mezitím mohl přejít z pump.fun
@@ -13,8 +18,8 @@ prodává stejné podíly jako on a platí pevný poplatek za transakce.
 - Hledání v historii vaultu začíná u bloku těsně za oknem (getBlock), ne u nejnovější
   transakce – u rušného poolu by se jinak listovalo tisíci stránek. Když RPC getBlock
   nebo cizí podpis v `before` nezvládne, listuje se od nejnovější, nejvýš --max-pages.
-- Výnos tradera se počítá taky jen z jeho prvního nákupu (stejné podíly prodejů), aby se
-  srovnávalo srovnatelné. Dokupy tradera kopie nedělá (bot je přeskočí).
+- Výnos tradera se počítá taky jen z nákupu, který kopie zkopírovala (a z prodejů po něm),
+  aby se srovnávalo srovnatelné. Dokupy tradera kopie nedělá (bot je přeskočí).
 - Ceny v USDC se přepočítají na SOL kurzem z jeho transakce (USDC→SOL→token cesta);
   když v ní není, aktuálním kurzem (výpis na to upozorní).
 
@@ -415,7 +420,7 @@ class CopyResult:
 class TripReplay:
     mint: str
     buy_sig: str
-    trader_pct: float | None  # výnos tradera z prvního nákupu (v SOL)
+    trader_pct: float | None  # výnos tradera z kopírovaného nákupu (v SOL)
     pump: dict[int, float | None] = field(default_factory=dict)  # cena +k s po jeho nákupu vs. jeho cena, %
     copies: dict[int, CopyResult] = field(default_factory=dict)
     sells: int = 0
@@ -423,10 +428,36 @@ class TripReplay:
     error: str | None = None
 
 
+def copy_entry(trip: RoundTrip, cfg, last_close: int | None) -> tuple[SwapSignal | None, str | None]:
+    """Nákup tradera, který by bot zkopíroval (jako bot.on_buy u každého nákupu zvlášť).
+
+    Vrací (nákup, None), nebo (None, důvod): "small" = všechny nákupy pod min_trader_buy_sol,
+    "cooldown" = jinak by prošel, ale token kopie prodala před méně než rebuy_cooldown_min."""
+    cooldown = cfg.rebuy_cooldown_min * 60 if cfg.rebuy_cooldown_min > 0 else 0
+    blocked = False
+    for s in trip.signals:
+        if s.side != "buy":
+            continue
+        if s.sol_amount is not None and s.sol_amount < cfg.min_trader_buy_sol:
+            continue
+        if cooldown and last_close is not None and (s.block_time or 0) - last_close < cooldown:
+            blocked = True
+            continue
+        return s, None
+    return None, "cooldown" if blocked else "small"
+
+
+def exits_after(trip: RoundTrip, buy: SwapSignal) -> list[SwapSignal]:
+    """Prodeje tradera po daném nákupu – dřívější prodeje kopie nemá z čeho kopírovat."""
+    idx = next((i for i, s in enumerate(trip.signals) if s is buy), -1)
+    return [s for s in trip.signals[idx + 1:] if s.side == "sell"]
+
+
 def replay_trip(crpc: CachedRpc, trip: RoundTrip, wallet: str, delays: list[int], cfg, ticket: float,
-                max_pages: int, current_rate: Callable[[], float | None]) -> TripReplay:
-    buy = trip.first_buy
-    exits = trip.exits
+                max_pages: int, current_rate: Callable[[], float | None],
+                entry: SwapSignal | None = None) -> TripReplay:
+    buy = entry or trip.first_buy
+    exits = exits_after(trip, buy) if buy else []
     out = TripReplay(trip.mint, buy.signature if buy else "", None, sells=len(exits))
 
     def unavailable(reason: str) -> TripReplay:
@@ -588,6 +619,8 @@ class ReplayResult:
     max_premium_pct: float
     min_trader_buy_sol: float
     current_rate: float | None = None
+    cooldown_skipped: int = 0  # nákup do rebuy_cooldown_min po prodeji (bot by ho nekopíroval)
+    rebuy_cooldown_min: float = 0.0
 
 
 def replay_trader(crpc: CachedRpc, wallet: str, signals: list[SwapSignal], cfg, delays: list[int],
@@ -596,21 +629,31 @@ def replay_trader(crpc: CachedRpc, wallet: str, signals: list[SwapSignal], cfg, 
                   progress: Callable[[int, int], None] | None = None) -> ReplayResult:
     prof = risk_profile(signals)
     trips = sorted(prof.trips, key=lambda t: t.buy_time)
-    def too_small(t: RoundTrip) -> bool:  # bot kopíruje jen nákupy aspoň min_trader_buy_sol (u SOL)
-        b = t.first_buy
-        return b is not None and b.sol_amount is not None and b.sol_amount < cfg.min_trader_buy_sol
-
-    small = sum(1 for t in trips if too_small(t))
-    todo = [t for t in trips if not too_small(t)][-max_trades:] if max_trades > 0 else []
+    # Pravidla bota v čase: min_trader_buy_sol u každého nákupu, rebuy_cooldown_min od konce
+    # předchozí kopie stejného tokenu (jen té, kterou by bot opravdu udělal).
+    copied: list[tuple[RoundTrip, SwapSignal]] = []
+    last_close: dict[str, int] = {}
+    small = cooldown = 0
+    for t in trips:
+        entry, why = copy_entry(t, cfg, last_close.get(t.mint))
+        if entry is None:
+            if why == "cooldown":
+                cooldown += 1
+            else:
+                small += 1
+            continue
+        copied.append((t, entry))
+        last_close[t.mint] = t.sell_time
+    todo = copied[-max_trades:] if max_trades > 0 else []
     ticket = ticket_sol(cfg, bankroll)
     out: list[TripReplay] = []
     errors = 0
-    for i, trip in enumerate(todo):
+    for i, (trip, entry) in enumerate(todo):
         try:
-            r = replay_trip(crpc, trip, wallet, delays, cfg, ticket, max_pages, current_rate)
+            r = replay_trip(crpc, trip, wallet, delays, cfg, ticket, max_pages, current_rate, entry=entry)
         except (RpcError, OSError, KeyError, TypeError, ValueError) as exc:
             errors += 1
-            r = TripReplay(trip.mint, trip.buy_sig or "", None,
+            r = TripReplay(trip.mint, entry.signature or "", None,
                            copies={d: CopyResult(UNAVAILABLE) for d in delays}, error=str(exc))
         out.append(r)
         if progress:
@@ -627,6 +670,8 @@ def replay_trader(crpc: CachedRpc, wallet: str, signals: list[SwapSignal], cfg, 
         errors=errors,
         max_premium_pct=cfg.max_entry_premium_pct,
         min_trader_buy_sol=cfg.min_trader_buy_sol,
+        cooldown_skipped=cooldown,
+        rebuy_cooldown_min=cfg.rebuy_cooldown_min,
     )
 
 
@@ -636,8 +681,14 @@ def _pct(v: float | None) -> str:
 
 def format_replay(name: str, res: ReplayResult, days: float) -> str:
     lines = [f"=== {name} – replay {days:.1f} dní, {res.closed} uzavřených obchodů ==="]
-    if res.small_skipped:
-        lines.append(f"Bot by nekopíroval {res.small_skipped} (trader dal pod {res.min_trader_buy_sol:g} SOL), "
+    if res.small_skipped or res.cooldown_skipped:
+        why = []
+        if res.small_skipped:
+            why.append(f"{res.small_skipped}× trader dal pod {res.min_trader_buy_sol:g} SOL")
+        if res.cooldown_skipped:
+            why.append(f"{res.cooldown_skipped}× blokováno cooldownem – znovu nákup do "
+                       f"{res.rebuy_cooldown_min:g} min po prodeji")
+        lines.append(f"Bot by nekopíroval {res.small_skipped + res.cooldown_skipped} ({', '.join(why)}), "
                      f"přehrávám {len(res.trips)}.")
     elif len(res.trips) < res.closed:
         lines.append(f"Přehrávám posledních {len(res.trips)} (limit --max-trades).")
