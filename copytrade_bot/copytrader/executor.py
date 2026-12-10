@@ -64,6 +64,17 @@ class Fill:
     signature: str | None = None
     premium_pct: float | None = None  # o kolik % dráž jsme koupili než trader
     wallet_empty: bool = False  # po prodeji v peněžence žádné tokeny nezůstaly (pozice je pryč)
+    # Pro deník obchodů (trades.csv). sol je vždy včetně poplatku transakce, když je známý
+    # (nákup: zaplaceno celkem, prodej: dostali jsme čistého).
+    quoted_out: float | None = None  # nabídka Jupiteru před swapem: nákup = surové tokeny, prodej = SOL
+    fee_sol: float | None = None  # poplatek transakce (papír: paper_tx_cost_sol, live: meta.fee z chainu)
+    block_time: int | None = None  # live: blockTime naší transakce
+    note: str = ""  # poznámka simulace / provedení (např. „bez zpožděné kotace“)
+
+
+def sell_slippage_bps(cfg: Config) -> int:
+    """Skluz při prodeji: chceme ven za každou cenu, proto aspoň 30 %."""
+    return max(cfg.slippage_bps, 3000)
 
 
 class BaseExecutor:
@@ -166,21 +177,51 @@ class BaseExecutor:
 
 
 class PaperExecutor(BaseExecutor):
-    """Nic neposílá na blockchain. Cenu bere z Jupiter nabídky v okamžiku kopírování
-    (realistické – zahrnuje zpoždění i skluz). Když Jupiter nejde, použije cenu tradera."""
+    """Nic neposílá na blockchain. Filtry kontrolují Jupiter nabídku v okamžiku kopírování,
+    pak papír počká paper_fill_delay_sec (jako přistání skutečné transakce), zeptá se znovu
+    a plní za tu pozdější nabídku. Když cena mezitím utekla víc, než dovolí skluz, swap by
+    naživo selhal – papír vyhodí SwapFailed a strhne jen poplatek. Když Jupiter nejde vůbec,
+    použije cenu tradera. Čekání blokuje hlavní smyčku (viz README)."""
 
-    def __init__(self, cfg: Config, jup: Jupiter, state: State):
+    def __init__(self, cfg: Config, jup: Jupiter, state: State, sleep=time.sleep):
         super().__init__(cfg, jup)
         self.state = state
+        self.sleep = sleep
 
     def available_sol(self) -> float:
         return self.state.paper_sol_balance
+
+    def _delayed_out(self, requote, t0_out: int, slippage_bps: int, what: str) -> tuple[int, str]:
+        """Nabídka po paper_fill_delay_sec: (výstup, poznámka). SwapFailed = cena utekla víc,
+        než dovolí skluz (naživo by transakce na chainu selhala), poplatek se strhne."""
+        delay = self.cfg.paper_fill_delay_sec
+        if delay <= 0:
+            return t0_out, ""
+        self.sleep(delay)
+        try:
+            out = int(requote()["outAmount"])
+        except (JupiterError, KeyError, TypeError, ValueError) as exc:
+            log.warning("Zpožděná kotace %s nejde (%s), plním za první nabídku", what, exc)
+            return t0_out, "bez zpožděné kotace"
+        if out < t0_out * (1 - slippage_bps / 1e4):
+            fee = self.cfg.paper_tx_cost_sol
+            self.state.paper_sol_balance -= fee
+            drop = (1 - out / t0_out) * 100 if t0_out else 0.0
+            raise SwapFailed(
+                f"{what}: za {delay:g} s cena utekla o {drop:.0f} % (víc než skluz {slippage_bps / 100:g} %) – "
+                f"naživo by transakce selhala, papírově zaplacen jen poplatek {fee:g} SOL"
+            )
+        return out, ""
 
     def buy(self, signal: SwapSignal, lamports: int) -> Fill:
         sol = lamports / LAMPORTS_PER_SOL
         try:
             quote, premium = self._buy_quote(signal, lamports)
-            fill = Fill(int(quote["outAmount"]), sol, "jupiter", premium_pct=premium)
+            t0 = int(quote["outAmount"])
+            out, note = self._delayed_out(
+                lambda: self.jup.quote_buy(signal.mint, lamports, self.cfg.slippage_bps), t0,
+                self.cfg.slippage_bps, "nákup")
+            fill = Fill(out, sol, "jupiter", premium_pct=premium, quoted_out=t0, note=note)
         except JupiterError as exc:
             if exc.route:  # Jupiter token nekoupí (žádná cesta) – ani naživo by to nešlo
                 raise SkipTrade(f"Jupiter token nekoupí: {exc}") from exc
@@ -191,14 +232,19 @@ class PaperExecutor(BaseExecutor):
                 raise SkipTrade(f"není cena (Jupiter: {exc})") from exc
             log.warning("Jupiter nedostupný, simuluji cenou tradera: %s", exc)
             fill = Fill(int(sol / price * 10**signal.decimals), sol, "trader")
-        fill.sol += self.cfg.paper_tx_cost_sol  # poplatek transakce jako naživo
+        fill.fee_sol = self.cfg.paper_tx_cost_sol
+        fill.sol += fill.fee_sol  # poplatek transakce jako naživo
         self.state.paper_sol_balance -= fill.sol
         return fill
 
     def sell(self, position: Position, token_raw: int, signal: SwapSignal | None) -> Fill:
         try:
             quote = self.jup.quote_sell(position.mint, token_raw, self.cfg.slippage_bps)
-            fill = Fill(token_raw, int(quote["outAmount"]) / LAMPORTS_PER_SOL, "jupiter")
+            t0 = int(quote["outAmount"])
+            out, note = self._delayed_out(
+                lambda: self.jup.quote_sell(position.mint, token_raw, self.cfg.slippage_bps), t0,
+                sell_slippage_bps(self.cfg), "prodej")
+            fill = Fill(token_raw, out / LAMPORTS_PER_SOL, "jupiter", quoted_out=t0 / LAMPORTS_PER_SOL, note=note)
         except JupiterError as exc:
             if signal is None:  # vlastní výstup bez ceny neprovádět – zkusí se při další kontrole
                 raise _sell_error(exc) from exc
@@ -210,7 +256,8 @@ class PaperExecutor(BaseExecutor):
                 sol = position.cost_sol * token_raw / position.token_raw
                 fill = Fill(token_raw, sol, "cost")
             log.warning("Jupiter nedostupný, prodej simulován (%s): %s", fill.price_source, exc)
-        fill.sol = max(0.0, fill.sol - self.cfg.paper_tx_cost_sol)  # poplatek transakce jako naživo
+        fill.fee_sol = self.cfg.paper_tx_cost_sol
+        fill.sol = max(0.0, fill.sol - fill.fee_sol)  # poplatek transakce jako naživo
         self.state.paper_sol_balance += fill.sol
         return fill
 
@@ -342,6 +389,15 @@ class LiveExecutor(BaseExecutor):
             log.warning("Zůstatek %s nejde zjistit: %s", mint[:6], exc)
             return None
 
+    @staticmethod
+    def _chain_fill(own: SwapSignal, sig: str, **kw) -> Fill:
+        """Fill podle naší transakce na chainu, včetně jejího poplatku (meta.fee = základ + priority
+        fee; Jito tip je převod, ten už v částce je) – jako papír s paper_tx_cost_sol."""
+        fee = (own.fee_lamports or 0) / LAMPORTS_PER_SOL
+        sol = own.quote_amount + fee if own.side == "buy" else max(0.0, own.quote_amount - fee)
+        return Fill(own.token_amount_raw, sol, "chain", sig,
+                    fee_sol=fee if own.fee_lamports is not None else None, block_time=own.block_time, **kw)
+
     def _own_swap(self, sig: str, mint: str, side: str) -> SwapSignal | None:
         try:
             tx = self.rpc.get_transaction(sig)
@@ -369,15 +425,17 @@ class LiveExecutor(BaseExecutor):
         sig, confirmed = self._execute(quote, {"side": "buy", "before": before,
                                                "out_raw": int(quote["outAmount"])})
         own = self._own_swap(sig, signal.mint, "buy") if confirmed else None
+        quoted = int(quote["outAmount"])
         if own:
-            return Fill(own.token_amount_raw, own.quote_amount, "chain", sig, premium_pct=premium)
+            return self._chain_fill(own, sig, premium_pct=premium, quoted_out=quoted)
         # Skutečný příchozí počet tokenů podle peněženky (přesnější než nabídka, skluz až 15 %).
         after = self._balance(signal.mint)
         if after is not None and after > before:
-            return Fill(after - before, lamports / LAMPORTS_PER_SOL, "balance", sig, premium_pct=premium)
+            return Fill(after - before, lamports / LAMPORTS_PER_SOL, "balance", sig, premium_pct=premium,
+                        quoted_out=quoted)
         if confirmed:
-            return Fill(int(quote["outAmount"]), lamports / LAMPORTS_PER_SOL, "jupiter", sig,
-                        premium_pct=premium)
+            return Fill(quoted, lamports / LAMPORTS_PER_SOL, "jupiter", sig,
+                        premium_pct=premium, quoted_out=quoted)
         raise PendingTx(sig, f"nákup {sig[:12]}… zatím nepotvrzen, sleduji ho dál", before=before,
                         out_raw=int(quote["outAmount"]))
 
@@ -390,7 +448,7 @@ class LiveExecutor(BaseExecutor):
         if status == "ok":
             own = self._own_swap(sig, mint, "buy")
             if own:
-                return Fill(own.token_amount_raw, own.quote_amount, "chain", sig)
+                return self._chain_fill(own, sig, quoted_out=info.get("out_raw") or None)
             after = self._balance(mint)
             if after is not None and after > info.get("before", 0):
                 return Fill(after - info.get("before", 0), sol, "balance", sig)
@@ -418,7 +476,7 @@ class LiveExecutor(BaseExecutor):
             return Fill(0, 0.0, "chain", None, wallet_empty=True)
         token_raw = min(token_raw, actual)
         # Při prodeji chceme ven za každou cenu – vyšší skluz.
-        slippage = max(self.cfg.slippage_bps, 3000)
+        slippage = sell_slippage_bps(self.cfg)
         try:
             quote = self.jup.quote_sell(position.mint, token_raw, slippage)
         except JupiterError as exc:
@@ -430,12 +488,13 @@ class LiveExecutor(BaseExecutor):
         after = self._balance(position.mint)
         empty = after == 0
         if own:
-            return Fill(own.token_amount_raw, own.quote_amount, "chain", sig, wallet_empty=empty)
+            return self._chain_fill(own, sig, wallet_empty=empty, quoted_out=out_sol)
         if after is not None and after < actual:
             sold = actual - after
-            return Fill(sold, out_sol * sold / token_raw, "balance", sig, wallet_empty=empty)
+            return Fill(sold, out_sol * sold / token_raw, "balance", sig, wallet_empty=empty,
+                        quoted_out=out_sol * sold / token_raw)
         if confirmed:
-            return Fill(token_raw, out_sol, "jupiter", sig, wallet_empty=empty)
+            return Fill(token_raw, out_sol, "jupiter", sig, wallet_empty=empty, quoted_out=out_sol)
         raise PendingTx(sig, f"prodej {sig[:12]}… zatím nepotvrzen, sleduji ho dál",
                         before=actual, amount=token_raw, out_sol=out_sol)
 
@@ -451,7 +510,9 @@ class LiveExecutor(BaseExecutor):
             raise PendingTx(sig, "zůstatek nejde ověřit")
         own = self._own_swap(sig, position.mint, "sell") if status == "ok" else None
         if own:
-            return Fill(own.token_amount_raw, own.quote_amount, "chain", sig, wallet_empty=after == 0)
+            return self._chain_fill(own, sig, wallet_empty=after == 0, quoted_out=(
+                position.pending_out_sol * own.token_amount_raw / position.pending_amount
+                if position.pending_amount else None))
         sold = position.pending_before - after
         if sold <= 0 and status == "ok":
             # Potvrzeno, ale zůstatek/transakce to zatím neukazuje (zpožděný uzel RPC).

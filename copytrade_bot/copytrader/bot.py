@@ -10,14 +10,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from .config import Config, Trader, risky_settings
+from .config import Config, Trader, bankroll_warning, risky_settings
 from .dexscreener import DexScreener, DexScreenerError
 from .executor import PendingTx, Unsellable, BaseExecutor, SkipTrade, SwapFailed
 from .notify import Notifier
 from .parser import LAMPORTS_PER_SOL, SwapSignal, parse_swap, parse_token_outflow, token_balance_changes
 from .rpc import RpcError, SolanaRpc
 from .rugcheck import mint_risks, top_holders_pct
-from .state import Position, State, log_trade
+from .state import Position, State, log_trade, migrate_trades
 from .watcher import TradeWatcher, ws_url_from_rpc
 from .xsignal import XClient, log_signal
 
@@ -35,6 +35,12 @@ MIN_POLL_GAP_SEC = 0.5  # i při záplavě zpráv z websocketu se ptát nejvýš
 
 def short(mint: str) -> str:
     return f"{mint[:4]}…{mint[-4:]}"
+
+
+def _g(x: float | None, digits: int = 6):
+    """Číslo do trades.csv: prázdné, když není; jinak na `digits` platných číslic (ceny
+    memecoinů jsou 1e-7 SOL, pevný počet desetinných míst by je smazal)."""
+    return "" if x is None else float(f"{x:.{digits}g}")
 
 
 def buy_size(cfg: Config, available: float, invested: float) -> float:
@@ -234,6 +240,7 @@ class CopyBot:
 
     def on_buy(self, trader: Trader, signal: SwapSignal) -> None:
         cfg = self.cfg
+        detect_delay = self.now() - signal.block_time if signal.block_time else None
         x_profile = f" · https://x.com/{trader.x}" if trader.x else ""
         self.notifier.send(
             f"🟢 {trader.name} KOUPIL {short(signal.mint)} za {signal.quote_amount:.3f} {signal.quote}\n"
@@ -278,7 +285,10 @@ class CopyBot:
         lamports = int(size * LAMPORTS_PER_SOL)
         ctx = {"mint": signal.mint, "trader": trader.name, "decimals": signal.decimals, "lamports": lamports,
                "trader_sig": signal.signature, "note": "; ".join(n for n in (liquidity, holders) if n),
-               "trader_balance_after": signal.trader_balance_after}
+               "trader_balance_after": signal.trader_balance_after,
+               # pro deník obchodů (i když se nákup potvrdí až později)
+               "trader_price_sol": self._trader_price(signal), "detect_delay_s": detect_delay,
+               "trader_block_time": signal.block_time}
         self._signing, self._signed_buy = ("buy", ctx), None
         try:
             fill = self.executor.buy(signal, lamports)
@@ -299,7 +309,8 @@ class CopyBot:
             raise SkipTrade("nákup nevrátil žádné tokeny")
         self.open_position(trader.name, signal.mint, signal.decimals, fill, signal.signature,
                            "; ".join(n for n in (liquidity, holders) if n), liquidity,
-                           trader_balance=signal.trader_balance_after)
+                           trader_balance=signal.trader_balance_after, trader_price=ctx["trader_price_sol"],
+                           detect_delay=detect_delay, trader_block_time=signal.block_time)
 
     def _refresh_trader_balance(self, trader: Trader, signal: SwapSignal) -> None:
         """Trader přikoupil token, který od něj už držíme (nebo kupujeme): zapamatovat jeho nový
@@ -317,9 +328,10 @@ class CopyBot:
 
     def open_position(self, trader_name: str, mint: str, decimals: int, fill, trader_sig: str,
                       note: str = "", liquidity: str = "", late: bool = False,
-                      trader_balance: int | None = None) -> None:
+                      trader_balance: int | None = None, trader_price: float | None = None,
+                      detect_delay: float | None = None, trader_block_time: float | None = None) -> None:
         cfg = self.cfg
-        self.state.positions[mint] = Position(
+        pos = self.state.positions[mint] = Position(
             mint=mint,
             trader=trader_name,
             token_raw=fill.token_raw,
@@ -329,6 +341,9 @@ class CopyBot:
             entry_signature=fill.signature,
             trader_entry_signature=trader_sig,
             trader_token_raw=trader_balance,
+            trader_price_sol=trader_price,
+            detect_delay_s=None if detect_delay is None else round(detect_delay, 1),
+            initial_cost_sol=fill.sol,
         )
         self.state.score(trader_name).copied += 1
         log_trade(cfg.state_dir, {
@@ -338,7 +353,9 @@ class CopyBot:
             "trader_signature": trader_sig,
             "note": "; ".join(n for n in (
                 "" if fill.premium_pct is None else f"{fill.premium_pct:+.0f}% vs trader", note,
-                "potvrzeno později" if late else "") if n),
+                getattr(fill, "note", ""), "potvrzeno později" if late else "") if n),
+            **self._ledger("buy", pos, "pending_late" if late else "copy", fill, fill.token_raw,
+                           trader_block_time, detect_delay),
         })
         tag = "📝 PAPÍROVĚ" if cfg.mode == "paper" else "💸"
         premium = "" if fill.premium_pct is None else f", cena {fill.premium_pct:+.0f} % oproti traderovi"
@@ -446,8 +463,9 @@ class CopyBot:
             pos.trader_sold_at = signal.block_time or self.now()
         if full_exit:  # kdyby náš prodej selhal, check_exits ho zkusí znovu
             pos.exit_requested = True
+        reason = "outflow" if signal.outflow else "copy" if full_exit else "partial_copy"
         pnl = self.sell_position(pos, amount, full_exit, signal, note,
-                                 fraction=None if full_exit else signal.sell_fraction)
+                                 fraction=None if full_exit else signal.sell_fraction, reason=reason)
         if pnl is None and pos.dump_check_pending:  # nebylo co prodat – vyhodnotit hned
             pos.dump_check_pending = False
             self.check_quick_dump(trader.name, pos, pos.trader_sold_at or self.now(), None)
@@ -475,10 +493,13 @@ class CopyBot:
             )
 
     def sell_position(self, pos: Position, amount: int, full_exit: bool, signal: SwapSignal | None,
-                      note: str, tp: bool = False, fraction: float | None = None) -> float | None:
+                      note: str, tp: bool = False, fraction: float | None = None,
+                      reason: str = "copy") -> float | None:
         """Prodá `amount` tokenů z pozice a zaúčtuje zisk/ztrátu (kopie i vlastní výstupy).
+        reason = proč (sloupec reason v trades.csv, viz state.TRADE_REASONS).
 
         Vrací zisk/ztrátu tohoto prodeje v SOL (None, když se nic neprodávalo)."""
+        detect_delay = self.now() - signal.block_time if signal and signal.block_time else None
         if pos.pending_sig:  # nejdřív vyřešit předchozí nepotvrzený prodej, ať neprodáme dvakrát
             self.resolve_pending_sell(pos)
             if pos.mint not in self.state.positions:
@@ -507,7 +528,8 @@ class CopyBot:
         pos.remember_trader_sell(trader_sig)
         if tp:
             pos.take_profit_done = True
-        return self._book_sell(pos, fill, full_exit, signal.signature if signal else "", note)
+        return self._book_sell(pos, fill, full_exit, signal.signature if signal else "", note,
+                               reason=reason, signal=signal, detect_delay=detect_delay)
 
     def resolve_pending_sell(self, pos: Position) -> bool:
         """Rozhodne o odeslaném, ale nepotvrzeném prodeji. PendingTx = pořád nevíme.
@@ -521,10 +543,12 @@ class CopyBot:
             return False
         if tp:
             pos.take_profit_done = True
-        self._book_sell(pos, fill, full, "", f"{note} (potvrzeno později)")
+        self._book_sell(pos, fill, full, "", f"{note} (potvrzeno později)", reason="pending_late")
         return True
 
-    def _book_sell(self, pos: Position, fill, full_exit: bool, trader_sig: str, note: str) -> float:
+    def _book_sell(self, pos: Position, fill, full_exit: bool, trader_sig: str, note: str,
+                   reason: str = "copy", signal: SwapSignal | None = None,
+                   detect_delay: float | None = None) -> float:
         sold = min(fill.token_raw, pos.token_raw)
         closed = full_exit or fill.wallet_empty or sold >= pos.token_raw
         # Při uzavření se započítá celý zbylý náklad – i když v peněžence bylo méně
@@ -550,7 +574,9 @@ class CopyBot:
             "mode": self.cfg.mode, "side": "sell", "trader": pos.trader, "mint": pos.mint,
             "sol": round(fill.sol, 6), "tokens": sold / 10**pos.decimals, "pnl_sol": round(pnl, 6),
             "price_source": fill.price_source, "our_signature": fill.signature or "",
-            "trader_signature": trader_sig, "note": note,
+            "trader_signature": trader_sig, "note": "; ".join(n for n in (note, getattr(fill, "note", "")) if n),
+            **self._ledger("sell", pos, reason, fill, sold, signal.block_time if signal else None,
+                           detect_delay, trader_exit=self._trader_price(signal) if signal else None),
         })
         sign = "+" if pnl >= 0 else ""
         self.notifier.send(
@@ -629,12 +655,13 @@ class CopyBot:
                 return
             pos.unsellable_since = None  # zase prodat jde
         if pos.exit_requested:
-            self.sell_position(pos, pos.token_raw, True, None, "prodej po traderovi (opakovaný pokus)")
+            self.sell_position(pos, pos.token_raw, True, None, "prodej po traderovi (opakovaný pokus)",
+                               reason="retry")
             return
         age_h = (self.now() - pos.opened_at) / 3600
         if cfg.max_hold_hours > 0 and age_h >= cfg.max_hold_hours:
             self.sell_position(pos, pos.token_raw, True, None,
-                               f"⌛ max. doba držení {cfg.max_hold_hours:g} h (max_hold_hours)")
+                               f"⌛ max. doba držení {cfg.max_hold_hours:g} h (max_hold_hours)", reason="max_hold")
             return
         if cfg.take_profit_x <= 0 and cfg.stop_loss_pct <= 0 and cfg.write_off_hours <= 0:
             return
@@ -646,12 +673,14 @@ class CopyBot:
         pos.unsellable_since = None  # cena se dá zjistit = token je prodejný
         multiple = value / pos.cost_sol
         if cfg.stop_loss_pct > 0 and multiple <= 1 - cfg.stop_loss_pct / 100:
-            self.sell_position(pos, pos.token_raw, True, None, f"🛑 Stop loss {(multiple - 1) * 100:+.0f} %")
+            self.sell_position(pos, pos.token_raw, True, None, f"🛑 Stop loss {(multiple - 1) * 100:+.0f} %",
+                               reason="stop_loss")
         elif cfg.take_profit_x > 0 and not pos.take_profit_done and multiple >= cfg.take_profit_x:
             share = cfg.take_profit_sell_pct / 100
             full = share >= 0.999
             self.sell_position(pos, pos.token_raw if full else int(pos.token_raw * share), full, None,
-                               f"🎯 Take profit {multiple:.1f}x, prodáno {cfg.take_profit_sell_pct:g} %", tp=True)
+                               f"🎯 Take profit {multiple:.1f}x, prodáno {cfg.take_profit_sell_pct:g} %", tp=True,
+                               reason="take_profit")
         else:  # zdravá pozice, nic se neprodává: starší chyby už nezvyšují prodlevu příští chyby
             pos.exit_failures, pos.next_exit_try = 0, 0.0
 
@@ -671,7 +700,8 @@ class CopyBot:
         log_trade(self.cfg.state_dir, {
             "mode": self.cfg.mode, "side": "sell", "trader": pos.trader, "mint": pos.mint, "sol": 0,
             "tokens": 0, "pnl_sol": round(pnl, 6), "price_source": "write-off", "our_signature": "",
-            "trader_signature": "", "note": note,
+            "trader_signature": "", "note": note, "position_id": pos.position_id, "reason": "write_off",
+            "trader_price_sol": _g(pos.trader_price_sol), "sol_usd": _g(self._sol_usd(), 5),
         })
         self.notifier.send(f"🪦 {short(pos.mint)}: {note} ({pnl:+.3f} SOL)")
 
@@ -689,7 +719,9 @@ class CopyBot:
                 self.notifier.send(f"ℹ️ Nákup {short(info['mint'])} ({sig[:12]}…) neprošel, nic se nekoupilo")
                 continue
             self.open_position(info["trader"], info["mint"], info["decimals"], fill, info.get("trader_sig", ""),
-                               info.get("note", ""), late=True, trader_balance=info.get("trader_balance_after"))
+                               info.get("note", ""), late=True, trader_balance=info.get("trader_balance_after"),
+                               trader_price=info.get("trader_price_sol"), detect_delay=info.get("detect_delay_s"),
+                               trader_block_time=info.get("trader_block_time"))
             pos = self.state.positions.get(info["mint"])
             remaining = info.get("trader_remaining")
             if pos is not None and remaining is not None:  # trader mezitím prodával
@@ -700,7 +732,8 @@ class CopyBot:
                 else:
                     try:
                         self.sell_position(pos, int(pos.token_raw * (1 - remaining)), False, None,
-                                           f"{(1 - remaining) * 100:.0f}% pozice tradera (prodal, než se náš nákup potvrdil)")
+                                           f"{(1 - remaining) * 100:.0f}% pozice tradera (prodal, než se náš nákup potvrdil)",
+                                           reason="partial_copy")
                     except SkipTrade as exc:
                         log.warning("Dorovnání prodeje tradera %s: %s", short(info["mint"]), exc)
             self.state.save()
@@ -857,11 +890,11 @@ class CopyBot:
         try:
             if full:
                 pnl = self.sell_position(pos, pos.token_raw, True, None,
-                                         "trader token už nedrží (prodej jsme nezachytili)")
+                                         "trader token už nedrží (prodej jsme nezachytili)", reason="missed_exit")
             else:
                 pnl = self.sell_position(pos, int(pos.token_raw * fraction), False, None,
                                          f"{fraction * 100:.0f}% pozice – trader drží méně (prodej jsme nezachytili)",
-                                         fraction=fraction)
+                                         fraction=fraction, reason="missed_exit")
         except PendingTx as exc:  # odešlo – o výsledku rozhodne check_exits
             log.info("%s: %s", short(pos.mint), exc)
             if not full:
@@ -895,6 +928,64 @@ class CopyBot:
 
     def today_pnl(self) -> float:
         return self.state.daily_pnl_sol.get(self.day(), 0.0)
+
+    # --- deník obchodů (trades.csv) -------------------------------------
+
+    def _trader_price(self, signal: SwapSignal | None) -> float | None:
+        """Cena tradera v SOL za token (i při platbě v USDC). Chyba deník nesmí shodit."""
+        if signal is None or signal.token_amount_raw <= 0:
+            return None
+        try:
+            return self.executor.trader_price_sol(signal)
+        except Exception as exc:
+            log.debug("Cenu tradera nejde zjistit: %s", exc)
+            return None
+
+    def _sol_usd(self) -> float | None:
+        """Cena SOL v USD pro daně (Jupiter, cache 60 s). Když nejde, prázdné."""
+        try:
+            return float(self.executor.jup.sol_price_usd())
+        except Exception as exc:
+            log.debug("Cenu SOL v USD nejde zjistit: %s", exc)
+            return None
+
+    def _ledger(self, side: str, pos: Position, reason: str, fill, token_raw: int,
+                trader_time: float | None, detect_delay: float | None,
+                trader_exit: float | None = None) -> dict:
+        """Strukturované sloupce trades.csv k nákupu/prodeji (viz README, Deník obchodů).
+
+        Ceny jsou bez poplatku transakce (fee_sol je zvlášť), sol je s ním. quoted_out/filled_out:
+        nákup = tokeny, prodej = SOL; slippage_pct = o kolik % méně, než slibovala nabídka
+        (papír: první nabídka vs. nabídka po paper_fill_delay_sec)."""
+        tokens = token_raw / 10**pos.decimals
+        fee = getattr(fill, "fee_sol", None)
+        gross = fill.sol - (fee or 0.0) if side == "buy" else fill.sol + (fee or 0.0)
+        our_price = gross / tokens if tokens > 0 and gross > 0 else None
+        quoted = getattr(fill, "quoted_out", None)
+        if side == "buy":
+            quoted = None if quoted is None else quoted / 10**pos.decimals
+            filled = tokens
+        else:
+            filled = gross
+        # skluz jen tam, kde je skutečný výsledek známý (ne odhad podle nabídky)
+        measured = (fill.price_source == "chain" or (side == "buy" and fill.price_source == "balance")
+                    or (not self.cfg.is_live and fill.price_source == "jupiter"))
+        slippage = (quoted - filled) / quoted * 100 if quoted and measured else None
+        trader_price = pos.trader_price_sol
+        premium = (our_price / trader_price - 1) * 100 if side == "buy" and our_price and trader_price else None
+        gap = (our_price / trader_exit - 1) * 100 if our_price and trader_exit else None
+        end = getattr(fill, "block_time", None) or (None if self.cfg.is_live else self.now())
+        fill_delay = end - trader_time if end and trader_time else None
+        return {
+            "position_id": pos.position_id, "reason": reason,
+            "trader_price_sol": _g(trader_price), "our_price_sol": _g(our_price),
+            "premium_pct": _g(premium, 4), "quoted_out": _g(quoted, 9), "filled_out": _g(filled, 9),
+            "slippage_pct": _g(slippage, 4),
+            "detect_delay_s": "" if detect_delay is None else round(detect_delay, 1),
+            "fill_delay_s": "" if fill_delay is None else round(fill_delay, 1),
+            "sol_usd": _g(self._sol_usd(), 5), "fee_sol": _g(fee),
+            "trader_exit_price_sol": _g(trader_exit), "exit_gap_pct": _g(gap, 4),
+        }
 
     def _on_signed(self, sig: str, info: dict) -> None:
         """Transakce je podepsaná a za chvíli odejde: zapsat ji do state.json hned teď.
@@ -983,6 +1074,15 @@ class CopyBot:
         if risky:
             notes.append("⚠️ Tvoje nastavení je odvážnější než doporučené: " + ", ".join(risky)
                          + ". Viz config.example.yaml a README (Velikost pozic).")
+        bankroll = bankroll_warning(self.cfg)
+        if bankroll and not any(r.startswith("paper_start_sol ") for r in risky):  # neopakovat totéž
+            notes.append(bankroll)
+        moved = migrate_trades(self.cfg.state_dir)
+        if moved:
+            notes.append(f"📒 trades.csv má starý formát – přesunut do {moved.name}. Nové obchody jdou do nového "
+                         "trades.csv s víc sloupci (position_id, reason, skluz, zpoždění, poplatek). Papír teď "
+                         "plní realističtěji (zpožděná kotace, vyšší poplatek) – měření papíru začíná znovu, "
+                         "starší papírové výsledky s novými nesrovnávej.")
         return notes
 
     def check_rug(self, signal: SwapSignal) -> None:

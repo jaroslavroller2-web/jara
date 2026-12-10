@@ -51,7 +51,8 @@ exit_check_sec: 15            # jak často kontrolovat ceny otevřených pozic
 max_drawdown_pct: 40          # kapitál (volné SOL + v pozicích) klesl o 40 % od startu = nekupovat, ozvat se. 0 = vypnuto
 heartbeat_hours: 24           # jednou denně zpráva „bot běží“ se souhrnem (na serveru poznáš, že nespadl)
 close_token_accounts: true    # live: po prodeji zavřít prázdný token účet – vrátí ~0.002 SOL (≈2 % obchodu za 0.1 SOL)
-paper_tx_cost_sol: 0.001      # papír: odečíst poplatek za každou transakci, ať výsledky nejsou lepší než naživo
+paper_tx_cost_sol: 0.002      # papír: odečíst poplatek za každou transakci (síť + priority fee), ať výsledky nejsou lepší než naživo
+paper_fill_delay_sec: 3       # papír kotuje znovu po 3 s jako reálné přistání transakce; až poběží live, nastav podle mediánu fill_delay_s (trades.csv). Bot po tu dobu stojí. 0 = vypnuto
 write_off_hours: 24           # token, který Jupiter 24 h vůbec neprodá (rug), odepsat jako ztrátu, ať neblokuje limity
 
 # --- X (Twitter) – jen s X_BEARER_TOKEN v .env, jinak se nic neplatí ---
@@ -60,6 +61,7 @@ x_lookback_min: 60            # hledat příspěvky za posledních tolik minut
 
 # --- Papírové obchodování ---
 paper_start_sol: 1.0          # simulovaný počáteční zůstatek – stejně jako skutečný účet, ať jsou velikosti nákupů reálné
+live_bankroll_sol: 1.0        # kolik SOL plánuješ dát naživo; když se liší od paper_start_sol, bot při startu upozorní
 
 state_dir: state
 

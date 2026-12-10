@@ -45,6 +45,7 @@ class SwapSignal:
     cash_before: float | None = None  # kolik měl trader před obchodem v měně obchodu (SOL nebo USD)
     trader_balance_after: int | None = None  # kolik tokenu trader držel po transakci (surové jednotky)
     outflow: bool = False  # tokeny odešly bez platby (převod jinam, výměna za jiný token, pálení)
+    fee_lamports: int | None = None  # poplatek transakce (základ + priority fee), když ho peněženka platila
 
     @property
     def sol_amount(self) -> float | None:
@@ -153,6 +154,7 @@ def parse_swap(tx: dict, wallet: str, signature: str | None = None) -> SwapSigna
         bonding_curve=not BONDING_CURVE_PROGRAMS.isdisjoint(_all_keys(tx)),
         cash_before=sol_before if quote == "SOL" else stable_before,
         trader_balance_after=post.get(mint, (0, decimals))[0],
+        fee_lamports=int(meta.get("fee", 0)) if idx == 0 else None,
     )
     if delta > 0 and quote_delta < 0:
         return SwapSignal(side="buy", token_amount_raw=delta, quote_amount=-quote_delta, **common)

@@ -5,7 +5,9 @@ pošle ti oznámení a obchod zkopíruje částkou podle velikosti účtu (vých
 bot prodá stejný podíl své pozice: 50 % → 50 %, všechno → všechno.
 
 **Výchozí režim je papírový (`mode: paper`).** Bot nic skutečně nekupuje, jen simuluje
-obchody za reálné ceny z Jupiteru a počítá, kolik bys vydělal nebo prodělal.
+obchody za reálné ceny z Jupiteru a počítá, kolik bys vydělal nebo prodělal. Aby papír nebyl
+růžovější než realita, plní každý obchod až za `paper_fill_delay_sec` (výchozí 3 s) za tehdejší
+cenu a strhne poplatek `paper_tx_cost_sol` (výchozí 0.002 SOL) – viz [Deník obchodů](#deník-obchodů-tradescsv).
 
 ## Jak to funguje
 
@@ -87,7 +89,8 @@ Důvod je nepovinný. Prodeje, take profit a stop loss běží dál. Zastavení 
 `status` a denní „💓 Bot běží“ ho ukazují. Stejně jako `unpause` to provede běžící bot do pár
 sekund (když neběží, hned po spuštění) a pošle oznámení.
 
-Všechny obchody se zapisují do `state/trades.csv`, otevírá se v Excelu.
+Všechny obchody se zapisují do `state/trades.csv`, otevírá se v Excelu. Co znamenají sloupce,
+je v [Deník obchodů](#deník-obchodů-tradescsv).
 
 Kolik obchodů traderi dělají (nákupy denně, velikosti, doba držení):
 
@@ -201,9 +204,12 @@ Další pojistky stavu:
   a `X_BEARER_TOKEN` a dlouhé base58 řetězce (privátní klíč; z podpisu transakce zůstane začátek).
 - **Odvážné nastavení.** Když `config.yaml` výslovně nastaví pojistky riskantněji než výchozí
   hodnoty (`position_pct`, `max_total_pct`, `max_open_positions`, `sol_reserve`,
-  `max_daily_loss_sol`, `trader_max_loss_sol`, `min_buy_sol`, v papíru i `paper_start_sol`),
-  bot je při startu vypíše jednou zprávou „⚠️ Tvoje nastavení je odvážnější než doporučené: …“.
-  Co v configu chybí, platí výchozí a nehlásí se.
+  `max_daily_loss_sol`, `trader_max_loss_sol`, `min_buy_sol`, v papíru i `paper_start_sol`
+  jiné než `live_bankroll_sol`), bot je při startu vypíše jednou zprávou „⚠️ Tvoje nastavení je
+  odvážnější než doporučené: …“. Co v configu chybí, platí výchozí a nehlásí se. Když papír běží
+  s jiným účtem, než jaký plánuješ naživo (`live_bankroll_sol`), přijde „⚠️ Papír běží na 5 SOL,
+  naživo plánuješ 1 SOL – …“: s 5 SOL by papír kupoval za strop 0.1 SOL (2 % účtu) místo 0.05 SOL
+  a poplatky by vážily polovičně.
 
 ## Ověření peněženek (stav 9. 12. 2026)
 
@@ -345,6 +351,45 @@ Hodnota účtu se počítá z toho, co jsi do pozic vložil (ne z jejich aktuál
 otevřené pozice v minusu, nákup je tedy trochu větší, než by byl podle tržní ceny – proto stop loss
 a strop 30 %.
 
+## Deník obchodů (trades.csv)
+
+Každý nákup a prodej je jeden řádek. Kromě času, částky (`sol`, včetně poplatku), tokenů,
+zisku (`pnl_sol`), podpisů a poznámky má deník tyhle sloupce:
+
+| sloupec | význam |
+|---|---|
+| `position_id` | 8 znaků, stejné pro nákup a všechny prodeje jedné pozice (i když se stejný token později koupí znovu) |
+| `reason` | proč: `copy` (kopie nákupu / celého prodeje), `partial_copy` (část), `outflow` (trader tokeny poslal pryč), `missed_exit` (kontrola zůstatku – prodej jsme nezachytili), `retry` (opakovaný prodej po chybě), `take_profit`, `stop_loss`, `max_hold`, `write_off` (odpis neprodejného), `pending_late` (live transakce potvrzená až dodatečně) |
+| `trader_price_sol`, `our_price_sol`, `premium_pct` | cena tradera při vstupu, naše cena (bez poplatku) a o kolik % jsme koupili dráž |
+| `quoted_out`, `filled_out`, `slippage_pct` | co slibovala nabídka Jupiteru, co jsme dostali (nákup v tokenech, prodej v SOL) a o kolik % méně. Papír: první nabídka proti nabídce po `paper_fill_delay_sec`; live: nabídka proti transakci na chainu |
+| `detect_delay_s`, `fill_delay_s` | za kolik s po obchodu tradera ho bot zpracoval a za kolik byl náš obchod hotový (live: blockTime naší transakce minus jeho) |
+| `sol_usd` | cena SOL v USD v tu chvíli (pro daně; prázdné, když Jupiter neodpověděl) |
+| `fee_sol` | poplatek transakce: papír `paper_tx_cost_sol`, live skutečný poplatek z chainu (základ + priority fee) |
+| `trader_exit_price_sol`, `exit_gap_pct` | u kopie prodeje: za kolik prodal trader a o kolik % hůř (záporné) nebo líp jsme prodali my |
+
+**Starý formát.** Když `trades.csv` ze starší verze bota má jiné sloupce, bot ho při startu
+(nebo při prvním obchodu) přejmenuje na `trades_v1.csv` a začne nový – žádný řádek se neztratí
+(když `trades_v1.csv` už existuje, vezme `trades_v1_2.csv` atd.). Přijde zpráva „📒 trades.csv má
+starý formát – přesunut do trades_v1.csv“.
+
+**Měření papíru začíná znovu.** Od této verze papír plní za zpožděnou kotaci a platí poplatek
+0.002 SOL místo 0.001 SOL za transakci, takže výsledky jsou horší než dřív – a realističtější.
+Starší papírové výsledky (`trades_v1.csv`, `status`) s novými nesrovnávej: 8 týdnů a 150 obchodů
+z [Než dáš skutečné peníze](#než-dáš-skutečné-peníze) se počítá od přechodu. Poznamenej si datum
+a „Realizovaný zisk/ztráta“ ze `status` v den přechodu – nové výsledky počítej od nich (nebo jen
+z nového `trades.csv`).
+
+**Zpožděné plnění papíru.** Skutečná transakce přistane na chainu za pár sekund a cena se mezitím
+pohne. Papír proto po kontrole filtrů (ty vidí první nabídku) počká `paper_fill_delay_sec`, zeptá
+se Jupiteru znovu a plní za tu pozdější nabídku. Když cena mezitím utekla víc, než dovolí skluz
+(`slippage_bps`, u prodeje aspoň 30 %), skutečný swap by na chainu selhal – papír obchod neprovede,
+strhne jen poplatek a hlásí „naživo by transakce selhala“ (prodej po traderovi pak zkusí znovu
+jako naživo). Když druhá nabídka nejde, plní za první s poznámkou „bez zpožděné kotace“.
+**Čekání blokuje celou smyčku bota:** po dobu 3 s nesleduje tradery ani nekontroluje ostatní pozice.
+S 1–2 tradery, kteří drží minuty až hodiny, to nevadí. U skalperů, kteří obchodují každých pár
+sekund, bot přijde o další signály – to je ale samo o sobě důvod je nekopírovat. Až poběží live,
+nastav `paper_fill_delay_sec` podle mediánu `fill_delay_s` z live řádků deníku.
+
 ## Nastavení (config.yaml)
 
 | položka | význam |
@@ -380,7 +425,9 @@ a strop 30 %.
 | `max_drawdown_pct` | pojistka celého účtu: když kapitál (volné SOL + vložené v pozicích) klesne o tolik % od prvního nákupu (výchozí 40), bot přestane kupovat a ozve se. Prodeje běží dál. Pokračovat (nebo po vkladu/výběru): `python -m copytrader reset-equity` (bot může běžet, převezme to sám) |
 | `heartbeat_hours` | jednou za tolik hodin (výchozí 24) zpráva „💓 Bot běží“ se souhrnem. Když nepřijde, bot nejede |
 | `close_token_accounts` | live: po prodeji celé pozice zavřít prázdný token účet. Vrátí ~0.002 SOL nájmu, u obchodu za 0.1 SOL je to ~2 % |
-| `paper_tx_cost_sol` | papír: kolik SOL odečíst za každou simulovanou transakci (poplatek sítě a priority fee, výchozí 0.001). Papírové výsledky pak nejsou lepší, než by byly naživo |
+| `paper_tx_cost_sol` | papír: kolik SOL odečíst za každou simulovanou transakci (poplatek sítě a priority fee, výchozí 0.002 – review odhaduje 0.003–0.006 SOL za nákup i prodej dohromady). Papírové výsledky pak nejsou lepší, než by byly naživo. Strhne se i u swapu, který by naživo selhal |
+| `paper_fill_delay_sec` | papír: po kolika s (výchozí 3) se Jupiter zeptá znovu a obchod se vyplní za tu pozdější cenu, jako když skutečná transakce přistane na chainu. Cena utekla víc než skluz = swap „selže“, zaplatí se jen poplatek. Po tu dobu bot stojí (viz [Deník obchodů](#deník-obchodů-tradescsv)). 0 = vypnuto, max 30 |
+| `live_bankroll_sol` | kolik SOL plánuješ dát naživo (výchozí 1). Jen pro porovnání: když `paper_start_sol` je jiný, bot při startu upozorní, že papír kupuje jinými částkami a poplatky váží jinak |
 | `x_max_results`, `x_lookback_min` | kontrola na X po nákupu (jen s `X_BEARER_TOKEN`): kolik příspěvků načíst (10–100) a za kolik minut zpět |
 
 ## Co používají profíci a co z toho bot umí

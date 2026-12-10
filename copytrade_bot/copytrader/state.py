@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import time
+import uuid
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
@@ -67,6 +68,12 @@ class Position:
     # Prodej po kontrole zůstatku (část pozice) selhal u tohoto zůstatku tradera: další kontrola
     # ho zopakuje, ale znovu nehlásí ani nepočítá jako zmeškaný odchod.
     reconcile_retry_balance: int | None = None
+    # Deník obchodů (trades.csv): id spojuje nákup s prodeji téže pozice, i když se stejný token
+    # později koupí znovu. Pozice ze starší verze bota dostanou při načtení nové id.
+    position_id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+    trader_price_sol: float | None = None  # za kolik SOL/token koupil trader (vstup, se kterým se srovnává)
+    detect_delay_s: float | None = None  # za kolik s po obchodu tradera (blockTime) ho bot zpracoval
+    initial_cost_sol: float | None = None  # kolik stál nákup (cost_sol se po částečných prodejích snižuje)
 
     def remember_trader_sell(self, sig: str) -> None:
         if sig and sig not in self.trader_sell_sigs:
@@ -286,13 +293,57 @@ def acquire_lock(state_dir: str | Path):
 TRADE_FIELDS = [
     "time", "mode", "side", "trader", "mint", "sol", "tokens", "pnl_sol",
     "price_source", "our_signature", "trader_signature", "note",
+    # od verze deníku 2 (starý trades.csv se přesune do trades_v1.csv):
+    "position_id", "reason", "trader_price_sol", "our_price_sol", "premium_pct",
+    "quoted_out", "filled_out", "slippage_pct", "detect_delay_s", "fill_delay_s",
+    "sol_usd", "fee_sol", "trader_exit_price_sol", "exit_gap_pct",
 ]
+
+# Proč obchod proběhl (sloupec reason).
+TRADE_REASONS = (
+    "copy",          # kopie nákupu / celého prodeje tradera
+    "partial_copy",  # kopie částečného prodeje tradera
+    "outflow",       # trader tokeny poslal pryč bez prodeje (převod, výměna) – prodán stejný podíl
+    "missed_exit",   # kontrola zůstatku: trader drží méně, prodej jsme nezachytili
+    "retry",         # opakovaný prodej po traderovi, předchozí pokus selhal
+    "take_profit", "stop_loss", "max_hold",
+    "write_off",     # neprodejný token odepsán jako ztráta
+    "pending_late",  # transakce potvrzená až dodatečně (live)
+)
+
+
+def migrate_trades(state_dir: str | Path) -> Path | None:
+    """trades.csv se starou hlavičkou přesune do trades_v1.csv (žádný řádek se neztratí, nic
+    se nepřepíše – když trades_v1.csv už je, vezme trades_v1_2.csv atd.). Vrací nový název
+    starého souboru, nebo None, když přesun nebyl potřeba."""
+    path = Path(state_dir) / "trades.csv"
+    try:
+        with path.open(newline="") as f:
+            header = next(csv.reader(f), None)
+    except FileNotFoundError:
+        return None
+    except (OSError, csv.Error, UnicodeDecodeError) as exc:
+        log.warning("trades.csv nejde přečíst (%s) – nechávám ho, jak je", exc)
+        return None
+    if not header or header == TRADE_FIELDS:
+        return None
+    target, n = path.with_name("trades_v1.csv"), 2
+    while target.exists():
+        target, n = path.with_name(f"trades_v1_{n}.csv"), n + 1
+    try:
+        os.replace(path, target)
+    except OSError as exc:
+        log.warning("trades.csv má starý formát, ale nejde přesunout (%s)", exc)
+        return None
+    log.warning("trades.csv má starý formát – přesunut do %s", target.name)
+    return target
 
 
 def log_trade(state_dir: str | Path, row: dict) -> None:
     path = Path(state_dir) / "trades.csv"
     path.parent.mkdir(parents=True, exist_ok=True)
-    new = not path.exists()
+    migrate_trades(state_dir)
+    new = not path.exists() or path.stat().st_size == 0
     with path.open("a", newline="") as f:
         w = csv.DictWriter(f, fieldnames=TRADE_FIELDS)
         if new:

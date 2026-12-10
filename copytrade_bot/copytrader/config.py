@@ -64,7 +64,7 @@ class Config:
     max_drawdown_pct: float = 40.0  # kapitál klesl o tolik % od startu = nekupovat (pojistka), 0 = vypnuto
     heartbeat_hours: float = 24.0  # jednou za tolik hodin poslat „bot běží“ se souhrnem, 0 = vypnuto
     close_token_accounts: bool = True  # live: po prodeji zavřít prázdný token účet, vrátí ~0.002 SOL nájmu
-    paper_tx_cost_sol: float = 0.001  # papír: poplatek za každou transakci (priority fee), ať výsledky nejsou růžovější
+    paper_tx_cost_sol: float = 0.002  # papír: poplatek za každou transakci (síť + priority fee), ať výsledky nejsou růžovější
     write_off_hours: float = 24.0  # token, který Jupiter tolik hodin neprodá (rug), odepsat jako ztrátu
     max_quick_dumps: int = 3  # tolik takových prodejů z posledních 10 kopií = tradera pozastavit, 0 = vypnuto
 
@@ -81,6 +81,10 @@ class Config:
 
     # Papírové obchodování
     paper_start_sol: float = 1.0  # stejně jako skutečný účet, ať papír ukáže reálné velikosti nákupů
+    # Papír kotuje znovu po tolika s (jako reálné přistání transakce) a plní za tu pozdější cenu;
+    # když cena mezitím utekla víc než slippage_bps, swap „selže“ a zaplatí se jen poplatek. 0 = vypnuto
+    paper_fill_delay_sec: float = 3.0
+    live_bankroll_sol: float = 1.0  # kolik SOL plánuješ dát naživo (jen pro upozornění, když papír běží s jinou částkou)
 
     state_dir: str = "state"
     traders: list[Trader] = field(default_factory=list)
@@ -157,6 +161,10 @@ def load_config(path: str | Path = "config.yaml") -> Config:
         else:
             raise SystemExit(f"buy_amount_sol ({cfg.buy_amount_sol:g}) je strop nákupu a nesmí být menší než "
                              f"min_buy_sol ({cfg.min_buy_sol:g}) – bot by nekoupil nikdy")
+    if cfg.paper_fill_delay_sec < 0 or cfg.paper_fill_delay_sec > 30:
+        raise SystemExit("paper_fill_delay_sec musí být 0–30 (papír po tu dobu stojí, bot nic jiného nedělá)")
+    if cfg.live_bankroll_sol <= 0:
+        raise SystemExit("live_bankroll_sol musí být kladné")
     if cfg.catchup_max_pages < 1:
         raise SystemExit("catchup_max_pages musí být aspoň 1")
     if cfg.mode not in ("paper", "live"):
@@ -193,8 +201,18 @@ def risky_settings(cfg: Config) -> list[str]:
             out.append(f"{key} {value:g} (vypnuto, doporučeno {default:g})")
         elif (direction == "up" and value > default) or (direction == "down" and value < default):
             out.append(f"{key} {value:g} (doporučeno {default:g})")
-    default_paper = Config.__dataclass_fields__["paper_start_sol"].default
-    if not cfg.is_live and "paper_start_sol" in cfg.explicit_keys and cfg.paper_start_sol != default_paper:
-        out.append(f"paper_start_sol {cfg.paper_start_sol:g} (doporučeno {default_paper:g} – stejně jako "
-                   "skutečný účet, jinak papír kupuje jinými částkami než naživo)")
+    if not cfg.is_live and "paper_start_sol" in cfg.explicit_keys and cfg.paper_start_sol != cfg.live_bankroll_sol:
+        out.append(f"paper_start_sol {cfg.paper_start_sol:g} (doporučeno {cfg.live_bankroll_sol:g} = live_bankroll_sol – "
+                   "stejně jako skutečný účet, jinak papír kupuje jinými částkami a poplatky váží jinak než naživo)")
     return out
+
+
+def bankroll_warning(cfg: Config) -> str:
+    """Papír běží s jiným účtem, než jaký plánuješ naživo: velikosti nákupů (position_pct,
+    strop buy_amount_sol) a podíl poplatků na obchodu nebudou srovnatelné. "" = v pořádku / live."""
+    if cfg.is_live or abs(cfg.paper_start_sol - cfg.live_bankroll_sol) < 1e-9:
+        return ""
+    if not {"paper_start_sol", "live_bankroll_sol"} & cfg.explicit_keys:
+        return ""  # jen výchozí hodnoty (Config bez souboru) – jako u risky_settings
+    return (f"⚠️ Papír běží na {cfg.paper_start_sol:g} SOL, naživo plánuješ {cfg.live_bankroll_sol:g} SOL – "
+            "velikosti nákupů a poměr poplatků nebudou srovnatelné.")

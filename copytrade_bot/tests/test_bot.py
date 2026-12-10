@@ -78,6 +78,7 @@ def make_bot(tmp_path, jup=None, dex=None, **cfg_overrides):
     cfg_overrides.setdefault("rebuy_cooldown_min", 0)
     cfg_overrides.setdefault("max_quick_dumps", 0)
     cfg_overrides.setdefault("paper_tx_cost_sol", 0)  # přesné P/L ve starších testech
+    cfg_overrides.setdefault("paper_fill_delay_sec", 0)  # zpožděné plnění papíru má vlastní testy (test_ledger.py)
     cfg_overrides.setdefault("max_drawdown_pct", 0)
     # starší testy počítají s pevnými 0.1 SOL na nákup a 5 SOL na papíře; procenta mají test_sizing.py
     cfg_overrides.setdefault("position_pct", 0)
