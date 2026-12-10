@@ -480,6 +480,8 @@ nastav `paper_fill_delay_sec` podle mediánu `fill_delay_s` z live řádků den�
 | `trader_reconcile_min` | jednou za tolik minut (výchozí 5) a hned po výpadku bot ověří na chainu, kolik tokenu trader ještě drží. Když drží nejvýš 10 % toho, co podle jeho posledního obchodu měl, prodá vše; když mu ubylo aspoň 25 %, prodá stejný podíl (když prodej selže, zkusí ho znovu při další kontrole). Zachytí prodej v jiné peněžence, přesun tokenů nebo prodej, který proběhl, když bot neběžel. Počet je ve `status` ve sloupci „zmešk.“. Funguje jen s Helius RPC – veřejné RPC tenhle dotaz odmítá, kontrola pak spí (v logu jednou „potřebuje Helius RPC“). 0 = vypnuto |
 | `sell_on_leader_exit` | `true` (výchozí): při zmeškaném odchodu tradera (viz `trader_reconcile_min`) prodat stejný podíl. `false`: jen ohlásit, prodej nechat na tobě |
 | `use_websocket` | obchod tradera zachytit hned přes websocket (~0.5 s), ne až při další kontrole. Funguje jen s RPC, které zprávy opravdu posílá (Helius). Veřejné publicnode odběr nepotvrdí – pak bot jede dotazováním každé 2 s a napíše to do logu |
+| `ws_poll_interval_sec` | když je websocket připojený a prokazatelně doručuje zprávy o obchodech (přišla aspoň jedna), obchod ohlásí hned on a dotaz na peněženky je jen záloha – bot se pak ptá jen jednou za tolik s (výchozí 20) místo `poll_interval_sec`. Šetří kvótu RPC: 2 tradeři po 2 s = ~86 000 dotazů za den, po 20 s ~9 000. Probuzení websocketem dál načte obchod hned, kontrola cen pozic (`exit_check_sec`) běží beze změny. Když websocket vypadne, bot se hned vrátí k `poll_interval_sec`. Max 60 (obchod, který websocket nedoručí, musí přijít včas na kopii, viz `max_copy_delay_sec`), 0 = vždy `poll_interval_sec` |
+| `rpc_daily_budget` | bot počítá RPC dotazy za den (místní čas, včetně opakování; jen běžící bot, ne `stats`/`replay`). „💓 Bot běží“ i `status` ukazují „RPC dotazů dnes: N“ a nad tímto počtem (výchozí 80 000) upozornění, v logu jednou za den. Nastav podle kvóty svého RPC (měsíční kvóta / 30). Počet se ukládá do `state/rpc_usage.json` (každou minutu) a přežije restart. 0 = upozornění vypnuto |
 | `priority_fee_mode` | `dynamic` (výchozí): poplatek odhadne Jupiter podle aktuálního provozu, se stropem `priority_fee_max_lamports`. `jito`: tip validátorům přes Jito, transakce jde i do Jito block engine (rychlejší při návalu). `fixed`: pevný `priority_fee_lamports` |
 | `max_daily_loss_sol` | denní limit ztráty: když realizovaná ztráta za dnešek (místní čas) dosáhne tolika SOL, bot do půlnoci nekupuje. Prodeje kopíruje dál. Počítá jen uzavřené obchody, ne propad otevřených pozic |
 | `trader_max_loss_sol` | když kopie jednoho tradera ztratí tolik SOL, bot ho pozastaví (viz `status` a `unpause`) |
@@ -555,8 +557,9 @@ Doporučená pravidla odtud:
 - **Trader prodávající za USDC:** prodej se zkopíruje (bot prodá za SOL), ale filtr
   `min_trader_buy_sol` platí jen pro nákupy za SOL.
 - **Rug pully:** token může jít během vteřin na nulu a trader to nemusí stihnout taky.
-- Na sledování 2–5 traderů stačí Helius zdarma. Pro rychlejší reakci jde přejít
-  z dotazování na websocket nebo Helius webhooky.
+- Na sledování 2–5 traderů stačí Helius zdarma: když websocket doručuje, bot se na peněženky
+  ptá jen každých `ws_poll_interval_sec` (20 s). Kolik dotazů za den spotřebuje, ukazuje
+  `status` a „💓 Bot běží“ („RPC dotazů dnes“, upozornění nad `rpc_daily_budget`).
 
 ## Testy
 

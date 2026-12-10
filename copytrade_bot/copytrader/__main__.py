@@ -32,7 +32,7 @@ from .liveness import add_file_log, keep_mac_awake, uptime_summary
 from .notify import Notifier
 from .redact import LOG_DATEFMT, LOG_FORMAT, install_log_redaction
 from .parser import LAMPORTS_PER_SOL, parse_swap
-from .rpc import SolanaRpc
+from .rpc import SolanaRpc, read_usage, usage_text
 from .state import State, acquire_lock
 from .stats import collect_signals, format_stats, summarize
 
@@ -98,6 +98,7 @@ def cmd_status(args) -> None:
     print(f"Dnes: {today:+.4f} SOL{limit}")
     print(uptime_summary(cfg.state_dir, sum(s.missed_exits for s in state.trader_stats.values()),
                          state.duplicates))
+    print(usage_text(read_usage(cfg.state_dir), cfg.rpc_daily_budget))
     print_scorecard(cfg, state)
     if not state.positions:
         print("Žádné otevřené pozice.")

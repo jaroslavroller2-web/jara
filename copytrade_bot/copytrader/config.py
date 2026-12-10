@@ -28,6 +28,10 @@ class Config:
     poll_interval_sec: float = 2.0
     ws_url: str | None = None  # websocket pro okamžité zachycení obchodu; None = odvodit z rpc_url
     use_websocket: bool = True
+    # Websocket prokazatelně doručuje zprávy o obchodech -> záložní dotaz jen jednou za tolik s
+    # (šetří kvótu RPC; probuzení websocketem dál hned). 0 = vždy poll_interval_sec
+    ws_poll_interval_sec: float = 20.0
+    rpc_daily_budget: int = 80_000  # víc RPC dotazů za den = upozornění v heartbeat a status, 0 = vypnuto
     catchup_max_pages: int = 8  # po výpadku dočíst nejvýš tolik stránek po 100 transakcích na tradera
     trader_reconcile_min: float = 5.0  # jak často ověřit, že trader naše tokeny ještě drží (jen Helius), 0 = vypnuto
     sell_on_leader_exit: bool = True  # trader token nedrží, ale prodej jsme neviděli: prodat stejný podíl (false = jen hlásit)
@@ -178,6 +182,11 @@ def load_config(path: str | Path = "config.yaml") -> Config:
         raise SystemExit("paper_fill_delay_sec musí být 0–30 (papír po tu dobu stojí, bot nic jiného nedělá)")
     if cfg.live_bankroll_sol <= 0:
         raise SystemExit("live_bankroll_sol musí být kladné")
+    if not 0 <= cfg.ws_poll_interval_sec <= 60:
+        raise SystemExit("ws_poll_interval_sec musí být 0–60 (záloha za websocket – s delší by obchod, který "
+                         "websocket nedoručí, přišel pozdě na kopii, viz max_copy_delay_sec)")
+    if cfg.rpc_daily_budget < 0:
+        raise SystemExit("rpc_daily_budget nesmí být záporné (0 = vypnuto)")
     if cfg.catchup_max_pages < 1:
         raise SystemExit("catchup_max_pages musí být aspoň 1")
     if cfg.max_clock_skew_sec != 0 and cfg.max_clock_skew_sec < 10:

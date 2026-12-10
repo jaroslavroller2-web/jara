@@ -18,7 +18,7 @@ from .liveness import (MIN_CLOCK_SKEW_SEC, SLEEP_DRIFT_SEC, UptimeLog, ping_heal
 from .notify import Notifier
 from .redact import redact
 from .parser import LAMPORTS_PER_SOL, SwapSignal, parse_swap, parse_token_outflow, token_balance_changes
-from .rpc import RpcError, SolanaRpc
+from .rpc import RpcError, SolanaRpc, usage_text
 from .rugcheck import mint_risks, top_holders_pct
 from .state import Position, State, log_trade, migrate_trades
 from .watcher import TradeWatcher, ws_url_from_rpc
@@ -130,10 +130,54 @@ class CopyBot:
         self.tx_processed = 0  # zpracované transakce traderů (pro souhrn po výpadku)
         self.trader_sells_copied = 0
         self.http_get = None  # pro testy: náhrada requests.get u pingu na healthcheck
+        self.watcher: TradeWatcher | None = None  # websocket (run_forever)
+        self._budget_logged_day = ""  # den, kdy log už hlásil překročení rpc_daily_budget
+        usage = self.rpc_usage
+        if usage is not None:  # dnešní počet RPC dotazů pokračuje i po restartu
+            usage.restore(cfg.state_dir)
 
     @property
     def traders(self) -> list[Trader]:
         return [t for t in self.cfg.traders if t.enabled]
+
+    @property
+    def rpc_usage(self):
+        """Počítadlo RPC dotazů (SolanaRpc.usage); None = RPC ho nemá (testy, jiné klienty)."""
+        return getattr(self.rpc, "usage", None)
+
+    def ws_delivering(self) -> bool:
+        """Websocket je připojený a prokazatelně doručuje zprávy o obchodech (veřejné RPC
+        odběr přijme, ale nic nepošle – tam se na něj spoléhat nejde)."""
+        w = self.watcher
+        return bool(w is not None and w.connected and w.delivering)
+
+    def poll_interval(self) -> float:
+        """Za kolik s se znovu zeptat RPC na transakce traderů. Když websocket doručuje, obchod
+        ohlásí hned on a dotaz je jen záloha – stačí jednou za ws_poll_interval_sec (šetří
+        kvótu RPC). Když websocket vypadne, hned zpátky na poll_interval_sec."""
+        cfg = self.cfg
+        if cfg.ws_poll_interval_sec > 0 and self.ws_delivering():
+            return max(cfg.poll_interval_sec, cfg.ws_poll_interval_sec)
+        return cfg.poll_interval_sec
+
+    def rpc_usage_text(self) -> str:
+        usage = self.rpc_usage
+        return usage_text(usage.today() if usage is not None else None, self.cfg.rpc_daily_budget)
+
+    def check_rpc_budget(self) -> bool:
+        """Jednou za den do logu, když počet RPC dotazů přešel rpc_daily_budget (Telegram to
+        ukáže heartbeat). Vrací True, když právě zapsal."""
+        usage, budget = self.rpc_usage, self.cfg.rpc_daily_budget
+        if usage is None or budget <= 0 or self._budget_logged_day == self.day():
+            return False
+        calls = usage.today()
+        if calls <= budget:
+            return False
+        self._budget_logged_day = self.day()
+        log.warning("RPC dotazů dnes už %d – nad denním rozpočtem %d (rpc_daily_budget). Dotazování teď "
+                    "každých %g s%s", calls, budget, self.poll_interval(),
+                    " (websocket doručuje)" if self.ws_delivering() else " (websocket nedoručuje)")
+        return True
 
     # --- sledování -------------------------------------------------------
 
@@ -1192,6 +1236,8 @@ class CopyBot:
             msg += f" Nákupy zastavené: {s.halted}."
         self.flush_uptime()
         msg += "\n" + self.uptime_text()
+        ws = " (websocket doručuje)" if self.ws_delivering() else ""
+        msg += f"\n{self.rpc_usage_text()}. Dotazování každých {self.poll_interval():g} s{ws}."
         self.notifier.send(msg)
         return msg
 
@@ -1339,7 +1385,9 @@ class CopyBot:
         zpráva o zaseknutí vypnutá (stall_alert_sec: 0) – zaseknutý bot pingovat nesmí nikdy."""
         if self.cfg.stall_alert_sec > 0:
             return self.cfg.stall_alert_sec
-        return max(PING_STALE_SEC, 3 * min(self.cfg.poll_interval_sec, self.cfg.exit_check_sec))
+        cfg = self.cfg
+        slowest_poll = max(cfg.poll_interval_sec, cfg.ws_poll_interval_sec)  # websocket doručuje
+        return max(PING_STALE_SEC, 3 * min(slowest_poll, cfg.exit_check_sec))
 
     def check_stall(self) -> bool:
         """Volá vlákno hlídače: smyčka stojí déle než stall_alert_sec (monotónní čas – spánek
@@ -1480,6 +1528,12 @@ class CopyBot:
             self.uptime.flush(self.now())
         except Exception as exc:  # statistika nesmí bota shodit
             log.warning("uptime.json nejde uložit: %s", exc)
+        self.save_rpc_usage()
+
+    def save_rpc_usage(self) -> None:
+        usage = self.rpc_usage
+        if usage is not None:
+            usage.save(self.cfg.state_dir)  # chybu zápisu jen zaloguje
 
     def mark_clean_shutdown(self) -> None:
         """Řádné ukončení (SIGTERM, Ctrl+C): výpadek do dalšího startu je restart, ne pád."""
@@ -1502,6 +1556,12 @@ class CopyBot:
 
     # --- smyčka ----------------------------------------------------------
 
+    def loop_wait(self, last_poll: float | None, last_exit_check: float) -> float:
+        """Za kolik s je na řadě další dotaz na transakce nebo kontrola výstupů (to dřívější)."""
+        poll_in = 0.0 if last_poll is None else self.poll_interval() - (self.mono() - last_poll)
+        exit_in = self.cfg.exit_check_sec - (self.now() - last_exit_check)
+        return max(0.0, min(poll_in, exit_in))
+
     def run_forever(self) -> None:
         cfg = self.cfg
         names = ", ".join(t.name for t in self.traders)
@@ -1522,12 +1582,14 @@ class CopyBot:
             watcher = TradeWatcher(cfg.ws_url or ws_url_from_rpc(cfg.rpc_url),
                                    [t.wallet for t in self.traders], wake)
             watcher.start()
+        self.watcher = watcher
         done = threading.Event()  # konec vláken hlídače
         if cfg.stall_alert_sec > 0:
             self._background(min(30.0, max(1.0, cfg.stall_alert_sec / 5)), self.check_stall, done)
         if cfg.healthcheck_url:  # první ping až po prvním celém kole (pád hned po startu = žádný ping)
             self._background(cfg.healthcheck_ping_sec, self.ping_healthcheck, done)
         last_exit_check = 0.0
+        last_poll: float | None = None  # monotónní čas posledního dotazu na transakce traderů
         last_reconcile = 0.0  # hned po startu: mezitím mohl trader prodat
         last_heartbeat = self.now()
         last_alive_save = last_uptime_flush = self.now()
@@ -1543,12 +1605,18 @@ class CopyBot:
         try:
             while not self.stop.is_set():
                 started = time.monotonic()
+                woken = wake.is_set()  # websocket ohlásil obchod (nebo se znovu připojil)
                 wake.clear()
                 self._beat("smyčka")
                 counts = (self.tx_processed, self.trader_sells_copied, self.skipped_old)
                 self.apply_requests()
-                ok, failed = self.poll_once() or (0, 0)
-                self._after_poll(ok, failed)
+                since_poll = None if last_poll is None else self.mono() - last_poll
+                # Po výpadku (_pending_gap ze _beat) vždy hned dohledat, i když by dotaz ještě nebyl na řadě.
+                if (woken or since_poll is None or since_poll < 0 or since_poll >= self.poll_interval()
+                        or self._pending_gap is not None):
+                    last_poll = self.mono()
+                    ok, failed = self.poll_once() or (0, 0)
+                    self._after_poll(ok, failed)
                 gap = self.take_gap()  # spánek / zaseknutí (i během sledování)
                 if gap is not None:
                     last_exit_check, force_reconcile = 0.0, True  # stop lossy a zůstatky traderů hned
@@ -1581,10 +1649,12 @@ class CopyBot:
                     last_uptime_flush = self.now()
                 if self.now() - last_alive_save >= ALIVE_SAVE_SEC:
                     self.state.save()  # last_alive: začátek případného výpadku na minutu přesně
+                    self.save_rpc_usage()  # ať `status` ukazuje počet dotazů na minutu přesně
                     last_alive_save = self.now()
-                # Dotazování běží vždy v pravidelném tempu, websocket nás jen probudí dřív.
-                interval = min(cfg.poll_interval_sec, cfg.exit_check_sec)
-                wake.wait(max(0.0, interval - (time.monotonic() - started)))
+                self.check_rpc_budget()
+                # Dotazování běží v pravidelném tempu (s doručujícím websocketem v pomalejším –
+                # ws_poll_interval_sec), websocket nás probudí dřív. Výstupy beze změny po exit_check_sec.
+                wake.wait(self.loop_wait(last_poll, last_exit_check))
                 elapsed = time.monotonic() - started
                 if elapsed < MIN_POLL_GAP_SEC:  # záplava zpráv (spam na peněženku) nesmí zahltit RPC
                     time.sleep(MIN_POLL_GAP_SEC - elapsed)

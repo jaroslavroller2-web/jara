@@ -1,9 +1,13 @@
 """Tenký klient pro Solana JSON-RPC s opakováním při chybách a rate limitu."""
 from __future__ import annotations
 
+import json
 import logging
+import os
+import threading
 import time
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 
 import requests
 
@@ -33,6 +37,86 @@ def _rpc_error_unsupported(error) -> bool:
     return any(t in message.lower() for t in UNSUPPORTED_TEXTS)
 
 
+USAGE_FILE = "rpc_usage.json"
+
+
+def local_day(ts: float) -> str:
+    """Den v místním čase (jako denní limit ztráty)."""
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+class RpcUsage:
+    """Kolik RPC dotazů (HTTP požadavků včetně opakování) bot dnes poslal. Placená / free
+    RPC (Helius) účtují každý dotaz – ať je vidět, kolik bot spotřebuje. Ukládá se do
+    state/rpc_usage.json, aby ho viděl i `status` (jiný proces) a přežil restart."""
+
+    def __init__(self, now: Callable[[], float] = time.time):
+        self.now = now
+        self._lock = threading.Lock()
+        self.day = local_day(now())
+        self.count = 0
+
+    def _roll(self) -> None:
+        day = local_day(self.now())
+        if day != self.day:
+            self.day, self.count = day, 0
+
+    def add(self, n: int = 1) -> None:
+        with self._lock:
+            self._roll()
+            self.count += n
+
+    def today(self) -> int:
+        with self._lock:
+            self._roll()
+            return self.count
+
+    def restore(self, state_dir: str | Path) -> None:
+        """Po restartu pokračovat v dnešním počtu (soubor z jiného dne se ignoruje)."""
+        saved = read_usage(state_dir, self.now())
+        if saved:
+            with self._lock:
+                self._roll()
+                self.count += saved
+
+    def save(self, state_dir: str | Path) -> None:
+        """Atomicky zapsat dnešní počet. Chyba zápisu bota neshodí (jen statistika)."""
+        with self._lock:
+            self._roll()
+            data = {"day": self.day, "calls": self.count}
+        path = Path(state_dir) / USAGE_FILE
+        try:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data))
+            os.replace(tmp, path)
+        except OSError as exc:
+            log.warning("%s nejde uložit: %s", USAGE_FILE, exc)
+
+
+def read_usage(state_dir: str | Path, now: float | None = None) -> int | None:
+    """Dnešní počet RPC dotazů z state/rpc_usage.json; 0 = soubor je z jiného dne,
+    None = bot ještě neměřil (nebo soubor nejde přečíst)."""
+    try:
+        data = json.loads((Path(state_dir) / USAGE_FILE).read_text())
+        day, calls = data["day"], int(data["calls"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return calls if day == local_day(time.time() if now is None else now) else 0
+
+
+def usage_text(calls: int | None, budget: int) -> str:
+    """„RPC dotazů dnes: N“ + upozornění nad denním rozpočtem (rpc_daily_budget, 0 = vypnuto)."""
+    if calls is None:
+        return "RPC dotazů dnes: zatím neměřeno"
+    text = f"RPC dotazů dnes: {calls}"
+    if budget > 0 and calls > budget:
+        text += (f" ⚠️ nad denním rozpočtem {budget} (rpc_daily_budget) – při placeném / free RPC hrozí "
+                 "vyčerpání kvóty; zvyš poll_interval_sec, zapni websocket (Helius) nebo sleduj méně traderů")
+    elif budget > 0:
+        text += f" (rozpočet {budget})"
+    return text
+
+
 class SolanaRpc:
     def __init__(self, url: str, timeout: float = 15.0, retries: int = 4):
         self.url = url
@@ -40,6 +124,7 @@ class SolanaRpc:
         self.retries = retries
         self.session = requests.Session()
         self._id = 0
+        self.usage = RpcUsage()
 
     def call(self, method: str, params: list | None = None, retries: int | None = None) -> Any:
         delay = 0.5
@@ -49,6 +134,7 @@ class SolanaRpc:
         for attempt in range(retries + 1):
             self._id += 1
             payload = {"jsonrpc": "2.0", "id": self._id, "method": method, "params": params or []}
+            self.usage.add()  # každý pokus je samostatný (účtovaný) dotaz
             try:
                 resp = self.session.post(self.url, json=payload, timeout=self.timeout)
                 if resp.status_code == 403:  # RPC metodu nepovolí (např. veřejné publicnode)

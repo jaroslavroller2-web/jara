@@ -7,6 +7,8 @@ rpc_url: https://solana-rpc.publicnode.com   # zdarma, drží jen ~1,5 dne histo
 jupiter_url: https://lite-api.jup.ag/swap/v1
 poll_interval_sec: 2          # jak často kontrolovat peněženky (když websocket nejde)
 use_websocket: true           # obchod tradera zachytit hned (~0.5 s) místo čekání na další kontrolu
+ws_poll_interval_sec: 20      # websocket prokazatelně doručuje (Helius) = záložní kontrola peněženek jen každých 20 s, šetří kvótu RPC (max 60, 0 = vždy poll_interval_sec)
+rpc_daily_budget: 80000       # víc RPC dotazů za den = upozornění v „💓 Bot běží“ a ve status (nastav podle kvóty svého RPC / 30). 0 = vypnuto
 catchup_max_pages: 8          # po výpadku (spánek Macu, restart) dočíst až 8 × 100 transakcí na tradera, ať žádný prodej nepropadne
 
 # --- Nákupy ---

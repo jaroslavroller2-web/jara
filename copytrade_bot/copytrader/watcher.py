@@ -2,7 +2,8 @@
 
 Bez websocketu se bot ptá každé 2 s. S ním mu RPC samo pošle zprávu ve chvíli, kdy
 peněženka tradera podepíše transakci – bot se hned probudí a obchod načte. Dotazování
-zůstává jako záloha (kdyby websocket vypadl, nic se neztratí).
+zůstává jako záloha (kdyby websocket vypadl, nic se neztratí); když websocket prokazatelně
+doručuje, běží záloha jen jednou za ws_poll_interval_sec (šetří kvótu RPC).
 """
 from __future__ import annotations
 
@@ -28,11 +29,13 @@ LIVENESS_SEC = 90.0  # tak dlouho bez jakékoli odpovědi (ani na ping) = spojen
 
 
 class TradeWatcher(threading.Thread):
-    """Websocket jen bota PROBUDÍ dřív – pravidelné dotazování běží dál ve stejném tempu.
+    """Websocket bota PROBUDÍ dřív – obchod se načte hned, ne až při dalším dotazu.
 
     Některá RPC (např. veřejné publicnode) websocket přijmou, ale zprávy o obchodech
     nikdy nepošlou. Kdyby se kvůli websocketu dotazovalo méně často, bot by byl pomalejší
-    než bez něj. Proto websocket nic nezpomaluje, jen zrychluje, když funguje."""
+    než bez něj. Proto se dotazování zpomalí (ws_poll_interval_sec) až ve chvíli, kdy je
+    websocket připojený (connected) a přišla aspoň jedna zpráva o obchodu (delivering).
+    Po výpadku spojení se hned vrací rychlé dotazování, dokud se odběr znovu nepotvrdí."""
 
     def __init__(self, ws_url: str, wallets: list[str], wake: threading.Event):
         super().__init__(daemon=True, name="trade-watcher")
