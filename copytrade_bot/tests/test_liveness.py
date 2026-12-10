@@ -96,6 +96,7 @@ def test_healthcheck_pings_only_while_loop_runs(tmp_path):
     bot.cfg.healthcheck_url = HC
     calls = []
     bot.http_get = lambda url, timeout: calls.append((url, timeout))
+    bot._loop_done()
     bot._beat("smyčka")
     assert bot.ping_healthcheck()
     assert calls == [(HC, 5)]
@@ -111,9 +112,71 @@ def test_healthcheck_sends_fail_while_rpc_down(tmp_path):
     bot.http_get = lambda url, timeout: calls.append(url)
     bot.rpc_fail_since = clock.now()
     clock.run(200)
+    bot._loop_done()
     bot._beat("smyčka")
     bot.ping_healthcheck()
     assert calls == [HC + "/fail"]
+
+
+def test_healthcheck_stops_on_hang_with_stall_alert_off(tmp_path):
+    """stall_alert_sec: 0 vypne jen zprávu „🧊“ – zaseknutá smyčka pingovat nesmí ani tak."""
+    bot, _, _, notes, clock = clocked(tmp_path, stall_alert_sec=0, poll_interval_sec=30, exit_check_sec=20)
+    bot.cfg.healthcheck_url = HC
+    calls = []
+    bot.http_get = lambda url, timeout: calls.append(url)
+    bot._loop_done()
+    bot._beat("smyčka")
+    clock.run(200)
+    assert bot.ping_healthcheck()
+    clock.run(3600)  # hlavní vlákno visí hodinu na síťovém volání
+    assert not bot.ping_healthcheck()
+    assert calls == [HC]
+    assert not any(m.startswith("🧊") for m in notes.messages)  # zpráva o zaseknutí zůstává vypnutá
+
+
+def test_healthcheck_stale_limit_follows_slow_loop(tmp_path):
+    bot, _, _, _, clock = clocked(tmp_path, stall_alert_sec=0, poll_interval_sec=600, exit_check_sec=600)
+    bot.cfg.healthcheck_url = HC
+    bot.http_get = lambda url, timeout: None
+    bot._loop_done()
+    bot._beat("smyčka")
+    clock.run(1000)  # kolo trvá 10 min – to není zaseknutí
+    assert bot.ping_healthcheck()
+    clock.run(1000)
+    assert not bot.ping_healthcheck()
+
+
+def test_no_healthcheck_ping_until_first_full_loop(tmp_path, monkeypatch):
+    """Pád v prvním kole (systemd restartuje každých ~10 s) nesmí držet healthchecks.io zelené."""
+    bot, rpc, state, notes, clock = clocked(tmp_path, use_websocket=False, poll_interval_sec=0)
+    monkeypatch.setattr(botmod.time, "sleep", lambda s: None)
+    bot.cfg.healthcheck_url = HC
+    calls = []
+    bot.http_get = lambda url, timeout: calls.append(url)
+
+    def boom():
+        raise OSError("trades.csv: Permission denied")
+
+    monkeypatch.setattr(bot, "check_exits", boom)
+    with pytest.raises(OSError):
+        bot.run_forever()
+    assert calls == []
+    assert not bot.ping_healthcheck()  # ani vlákno pingů
+
+
+def test_healthcheck_ping_starts_after_first_full_loop(tmp_path, monkeypatch):
+    seen = []
+
+    def ping(bot, clock):
+        seen.append(bot.ping_healthcheck())
+
+    bot, state, notes, clock, calls = loop_bot(tmp_path, monkeypatch, [ping, ping])
+    bot.cfg.healthcheck_url = HC
+    pings = []
+    bot.http_get = lambda url, timeout: pings.append(url)
+    bot.run_forever()
+    assert seen == [False, True]  # v prvním kole ještě ne, po jeho dokončení ano
+    assert pings == [HC, HC]  # hned po prvním celém kole, pak z druhého kola
 
 
 def test_healthcheck_errors_never_raise():
@@ -237,6 +300,7 @@ def loop_bot(tmp_path, monkeypatch, events):
     bot, rpc, state, notes, clock = clocked(tmp_path, use_websocket=False, exit_check_sec=1e6,
                                             poll_interval_sec=0, trader_reconcile_min=0)
     monkeypatch.setattr(botmod.time, "sleep", lambda s: None)
+    state.last_alive = None  # jako první start (make_bot už jednou sledoval)
     calls = {"exits": 0, "reconcile": 0, "poll": 0}
 
     def poll():
@@ -325,6 +389,25 @@ def test_crash_is_told_from_restart(tmp_path, monkeypatch):
     bot.run_forever()
     assert outages(tmp_path)[0]["cause"] == "crash"
     assert any("pád nebo vypnutí" in m for m in notes.messages)
+
+
+def test_quick_crash_restart_is_recorded(tmp_path, monkeypatch):
+    """Smyčka pádů pod systemd (restart za ~15 s): každý pád do outages.csv a oznámit."""
+    bot, state, notes, clock, calls = loop_bot(tmp_path, monkeypatch, [])
+    state.last_alive, state.clean_shutdown = NOW - 15, False
+    bot.run_forever()
+    rows = outages(tmp_path)
+    assert len(rows) == 1 and rows[0]["cause"] == "crash"
+    assert "😴 Bot 15 s nejel (pád nebo vypnutí bez ukončení). Dohledávám zmeškané obchody…" in notes.messages
+    assert calls["reconcile"] == 1
+
+
+def test_crash_alert_respects_gap_alert_off(tmp_path, monkeypatch):
+    bot, state, notes, clock, calls = loop_bot(tmp_path, monkeypatch, [])
+    bot.cfg.gap_alert_sec = 0
+    state.last_alive, state.clean_shutdown = NOW - 15, False
+    bot.run_forever()
+    assert not (tmp_path / "outages.csv").exists()
 
 
 def test_quick_restart_is_quiet(tmp_path, monkeypatch):

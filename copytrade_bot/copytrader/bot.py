@@ -37,6 +37,7 @@ MIN_POLL_GAP_SEC = 0.5  # i při záplavě zpráv z websocketu se ptát nejvýš
 JUP_DOWN_ALERT_SEC = 600  # Jupiter tolik s nedal cenu žádné otevřené pozici = oznámení
 CLOCK_CHECK_SEC = 6 * 3600  # jak často porovnat hodiny počítače s blockchainem
 ALIVE_SAVE_SEC = 60  # jak často uložit state.last_alive (přesnost začátku výpadku)
+PING_STALE_SEC = 300  # bez stall_alert_sec: smyčka tolik s bez postupu = nepingovat healthcheck
 UPTIME_FLUSH_SEC = 600  # jak často zapsat state/uptime.json
 DUPLICATE_WINDOW_SEC = 24 * 3600  # dvojitý nákup hlídat i u pozic uzavřených za tolik s
 WATCHDOG_PING_SEC = 1.0  # systemd watchdog nejvýš jednou za sekundu
@@ -118,6 +119,7 @@ class CopyBot:
         self.beat_wall, self.beat_mono = now(), mono()  # poslední postup práce
         self._health_lock = threading.Lock()
         self._stalled: float | None = None  # beat_mono, u kterého přišlo hlášení o zaseknutí
+        self.loop_done_mono: float | None = None  # konec posledního celého kola smyčky (None = ještě žádné)
         self._pending_gap: dict | None = None  # výpadek zjištěný v _beat, vyřídí ho smyčka
         self._watchdog_at = -1e18
         self.rpc_fail_since: float | None = None  # od kdy RPC nejde u žádného tradera
@@ -1328,6 +1330,17 @@ class CopyBot:
         elif stalled is not None:
             self.notifier.send(f"✅ Bot zase běží (zaseknutí {mono_gap / 60:.0f} min).")
 
+    def _loop_done(self) -> None:
+        """Celé kolo smyčky (sledování, výstupy, kontrola zůstatků) doběhlo bez pádu."""
+        self.loop_done_mono = self.mono()
+
+    def ping_stale_sec(self) -> float:
+        """Po kolika s bez postupu smyčky přestat pingovat healthcheck. Nezávisí na tom, jestli je
+        zpráva o zaseknutí vypnutá (stall_alert_sec: 0) – zaseknutý bot pingovat nesmí nikdy."""
+        if self.cfg.stall_alert_sec > 0:
+            return self.cfg.stall_alert_sec
+        return max(PING_STALE_SEC, 3 * min(self.cfg.poll_interval_sec, self.cfg.exit_check_sec))
+
     def check_stall(self) -> bool:
         """Volá vlákno hlídače: smyčka stojí déle než stall_alert_sec (monotónní čas – spánek
         počítače se nepočítá) -> jednou oznámit a zapsat do logu, kde vlákna stojí.
@@ -1352,13 +1365,14 @@ class CopyBot:
                 and self.now() - self.rpc_fail_since >= self.cfg.rpc_down_alert_sec)
 
     def ping_healthcheck(self) -> bool:
-        """Ping dead-man's switch (HEALTHCHECK_URL), jen když smyčka nestojí; při výpadku RPC
-        /fail. Když bot spadne, zasekne se nebo počítač spí, pingy přestanou a služba
-        (healthchecks.io) pošle upozornění sama. Vrací True = ping odeslán."""
+        """Ping dead-man's switch (HEALTHCHECK_URL), jen když smyčka už aspoň jednou celá doběhla
+        a nestojí; při výpadku RPC /fail. Když bot spadne (i opakovaně hned po startu), zasekne
+        se nebo počítač spí, pingy přestanou a služba (healthchecks.io) pošle upozornění sama.
+        Vrací True = ping odeslán."""
         url = self.cfg.healthcheck_url
-        if not url:
+        if not url or self.loop_done_mono is None:
             return False
-        if self.cfg.stall_alert_sec > 0 and self.mono() - self.beat_mono >= self.cfg.stall_alert_sec:
+        if self.mono() - self.beat_mono >= self.ping_stale_sec():
             return False
         return ping_healthcheck(url, fail=self.rpc_down(), http_get=self.http_get)
 
@@ -1415,16 +1429,19 @@ class CopyBot:
         return gap
 
     def check_restart_gap(self) -> dict | None:
-        """Při startu: bot naposledy běžel před víc než gap_alert_sec -> řádek do outages.csv
-        (restart = řádně ukončený, crash = pád / vypnutí bez ukončení) a oznámení."""
+        """Při startu: řádek do outages.csv a oznámení, když bot minule spadl (crash = pád /
+        vypnutí bez ukončení – vždy, i krátký restart systemd po pádu) nebo byl řádně ukončený
+        a nejel déle než gap_alert_sec (restart). gap_alert_sec 0 = vypnuto."""
         last, clean = self.state.last_alive, self.state.clean_shutdown
         now = self.now()
-        if not last or self.cfg.gap_alert_sec <= 0 or now - last <= self.cfg.gap_alert_sec:
+        if not last or self.cfg.gap_alert_sec <= 0 or (clean and now - last <= self.cfg.gap_alert_sec):
             return None
         cause = "restart" if clean else "crash"
         record_outage(self.cfg.state_dir, last, now, cause)
         why = "restart" if clean else "pád nebo vypnutí bez ukončení"
-        self.notifier.send(f"😴 Bot {(now - last) / 60:.0f} min nejel ({why}). Dohledávám zmeškané obchody…")
+        sec = max(0.0, now - last)
+        took = f"{sec / 60:.0f} min" if sec >= 60 else f"{sec:.0f} s"
+        self.notifier.send(f"😴 Bot {took} nejel ({why}). Dohledávám zmeškané obchody…")
         return {"start": last, "end": now, "cause": cause, "stalled": False}
 
     def check_clock(self) -> float | None:
@@ -1508,8 +1525,7 @@ class CopyBot:
         done = threading.Event()  # konec vláken hlídače
         if cfg.stall_alert_sec > 0:
             self._background(min(30.0, max(1.0, cfg.stall_alert_sec / 5)), self.check_stall, done)
-        if cfg.healthcheck_url:
-            self.ping_healthcheck()  # hned po startu
+        if cfg.healthcheck_url:  # první ping až po prvním celém kole (pád hned po startu = žádný ping)
             self._background(cfg.healthcheck_ping_sec, self.ping_healthcheck, done)
         last_exit_check = 0.0
         last_reconcile = 0.0  # hned po startu: mezitím mohl trader prodat
@@ -1544,6 +1560,10 @@ class CopyBot:
                                        and self.now() - last_reconcile >= cfg.trader_reconcile_min * 60):
                     self.reconcile_all()  # po výpadku i s trader_reconcile_min 0: neověří, ale nic nerozbije
                     last_reconcile, force_reconcile = self.now(), False
+                first_loop = self.loop_done_mono is None
+                self._loop_done()
+                if first_loop and cfg.healthcheck_url:
+                    self.ping_healthcheck()  # hned, ne až za healthcheck_ping_sec
                 if catchup is not None and not self.stop.is_set():
                     n, sells, old = (a - b for a, b in zip(
                         (self.tx_processed, self.trader_sells_copied, self.skipped_old), counts))

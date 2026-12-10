@@ -212,8 +212,11 @@ Mrtvý bot sám nic neoznámí. Proto:
 - **Dead-man's switch (healthchecks.io, zdarma).** Na https://healthchecks.io založ check
   (Period 5 min, Grace 10 min), v Integrations zapni Telegram nebo e-mail a Ping URL dej do
   `.env` jako `HEALTHCHECK_URL=https://hc-ping.com/…`. Bot ji pingne každých
-  `healthcheck_ping_sec` (60 s), ale jen když smyčka opravdu běží. Když bot spadne, zasekne
-  se, server vypadne nebo Mac usne, pingy přestanou a do ~10 min ti napíše healthchecks.io.
+  `healthcheck_ping_sec` (60 s), ale jen když smyčka opravdu běží: první ping až po prvním
+  celém kole (bot, který padá hned po startu a systemd ho dokola restartuje, nepingne nikdy)
+  a nikdy, když smyčka stojí déle než `stall_alert_sec` (při `stall_alert_sec: 0` aspoň 5 min).
+  Když bot spadne, zasekne se, server vypadne nebo Mac usne, pingy přestanou a do ~10 min ti
+  napíše healthchecks.io.
   Když nejde RPC, bot posílá `/fail` (check zčervená hned). Služba dostane jen náhodné UUID,
   žádná data o obchodech. Výpadek healthchecks.io bota neohrozí.
 - **Zaseknutí.** Když smyčka 5 min (`stall_alert_sec`) nepokročí (visící síťové volání),
@@ -225,7 +228,8 @@ Mrtvý bot sám nic neoznámí. Proto:
   návratu „📡 RPC zase funguje“. Stejně tak „💱 Jupiter … nedává ceny“, když 10 min nedá cenu
   žádné otevřené pozici (stop loss a take profit pak nefungují).
 - **Spánek, zaseknutí, restart.** Když bot nejel déle než `gap_alert_sec` (2 min), napíše
-  proč (počítač spal / zaseknutí / restart / pád), hned zkontroluje výstupy a zůstatky
+  proč (počítač spal / zaseknutí / restart / pád; pád hlásí vždy, i když ho systemd za 10 s
+  znovu spustil – „😴 Bot 15 s nejel (pád nebo vypnutí bez ukončení)“), hned zkontroluje výstupy a zůstatky
   traderů, dočte zmeškané obchody a pošle souhrn „✅ Dohledáno: 12 transakcí, 1 prodejů
   tradera zkopírováno, 9 starých přeskočeno.“ Každý výpadek je řádek v `state/outages.csv`
   (začátek, konec, minuty, příčina `restart` = řádně ukončený, `crash` = pád nebo vypnutí,
@@ -484,9 +488,9 @@ nastav `paper_fill_delay_sec` podle mediánu `fill_delay_s` z live řádků den�
 | `max_drawdown_pct` | pojistka celého účtu: když kapitál (volné SOL + vložené v pozicích) klesne o tolik % od prvního nákupu (výchozí 40), bot přestane kupovat a ozve se. Prodeje běží dál. Pokračovat (nebo po vkladu/výběru): `python -m copytrader reset-equity` (bot může běžet, převezme to sám) |
 | `heartbeat_hours` | jednou za tolik hodin (výchozí 24) zpráva „💓 Bot běží“ se souhrnem a uptime. Když nepřijde, bot nejede |
 | `healthcheck_ping_sec` | jak často (výchozí 60 s) pingnout `HEALTHCHECK_URL` z `.env` (healthchecks.io). Pinguje jen běžící smyčka; při výpadku RPC `/fail`. Bez `HEALTHCHECK_URL` nic. Viz [Hlídání provozu](#hlídání-provozu) |
-| `stall_alert_sec` | smyčka tolik s (výchozí 300) nepokročí = „🧊 Bot se zasekl“ a výpis vláken do logu, po rozjetí „✅ Bot zase běží“. Spánek počítače se nepočítá. 0 = vypnuto |
+| `stall_alert_sec` | smyčka tolik s (výchozí 300) nepokročí = „🧊 Bot se zasekl“ a výpis vláken do logu, po rozjetí „✅ Bot zase běží“, a healthcheck se přestane pingat. Spánek počítače se nepočítá. 0 = zpráva vypnutá (healthcheck se pak přestane pingat po 5 min bez postupu) |
 | `rpc_down_alert_sec` | RPC tolik s (výchozí 180) nejde u žádného tradera = „📡 RPC nefunguje“, po návratu „📡 RPC zase funguje“. 0 = vypnuto |
-| `gap_alert_sec` | bot nejel déle než tolik s (výchozí 120: spánek, zaseknutí, restart, pád) = oznámení, řádek v `state/outages.csv`, hned kontrola výstupů a zůstatků traderů a souhrn dohledaných obchodů. 0 = vypnuto |
+| `gap_alert_sec` | bot nejel déle než tolik s (výchozí 120: spánek, zaseknutí, restart; pád bez řádného ukončení vždy, i kratší) = oznámení, řádek v `state/outages.csv`, hned kontrola výstupů a zůstatků traderů a souhrn dohledaných obchodů. 0 = vypnuto |
 | `max_clock_skew_sec` | hodiny počítače se od času posledního bloku liší o víc (výchozí 10 s, menší nejde – blok je 1–2 s pozadu) = upozornění. Kontroluje se při startu a každých 6 h. 0 = vypnuto |
 | `prevent_mac_sleep` | `true` (výchozí): na Macu `run` spustí `caffeinate`, aby počítač neusnul, dokud bot běží. Zavřené víko na baterii ho uspí i tak. Viz [Bot na Macu](#bot-na-macu) |
 | `close_token_accounts` | live: po prodeji celé pozice zavřít prázdný token účet. Vrátí ~0.002 SOL nájmu, u obchodu za 0.1 SOL je to ~2 % |

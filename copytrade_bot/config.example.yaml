@@ -57,9 +57,9 @@ write_off_hours: 24           # token, který Jupiter 24 h vůbec neprodá (rug)
 
 # --- Hlídání, že bot žije (README: Hlídání provozu) ---
 healthcheck_ping_sec: 60      # jak často pingnout HEALTHCHECK_URL z .env (healthchecks.io zdarma) – když pingy přestanou, ozve se služba sama
-stall_alert_sec: 300          # smyčka stojí 5 min (zaseknutá síť) = „🧊 Bot se zasekl“ a výpis do logu. 0 = vypnuto
+stall_alert_sec: 300          # smyčka stojí 5 min (zaseknutá síť) = „🧊 Bot se zasekl“ a výpis do logu. 0 = zpráva vypnuta (healthcheck stejně přestane pingat po 5 min)
 rpc_down_alert_sec: 180       # RPC 3 min nejde u žádného tradera = „📡 RPC nefunguje“ (obchody traderů bot nevidí). 0 = vypnuto
-gap_alert_sec: 120            # bot nejel víc než 2 min (spánek Macu, zaseknutí, restart) = oznámení, hned stop lossy a dohledání. 0 = vypnuto
+gap_alert_sec: 120            # bot nejel víc než 2 min (spánek Macu, zaseknutí, restart; pád vždy) = oznámení, hned stop lossy a dohledání. 0 = vypnuto
 max_clock_skew_sec: 10        # hodiny počítače se liší od blockchainu o víc než 10 s = upozornit (min 10, 0 = vypnuto)
 prevent_mac_sleep: true       # na Macu spustit caffeinate, aby počítač neusnul, dokud bot běží (víko zavřené na baterii ho uspí i tak)
 
