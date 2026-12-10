@@ -110,21 +110,22 @@ def cmd_status(args) -> None:
 
 def print_scorecard(cfg, state) -> None:
     names = [t.name for t in cfg.traders] + [n for n in state.trader_stats if n not in {t.name for t in cfg.traders}]
-    print(f"\n{'trader':<12}{'kopií':>7}{'přeskoč.':>9}{'uzavř.':>8}{'úspěš.':>8}{'P/L SOL':>10}{'rychlé':>8}  stav")
+    print(f"\n{'trader':<12}{'kopií':>7}{'přeskoč.':>9}{'uzavř.':>8}{'úspěš.':>8}{'P/L SOL':>10}{'rychlé':>8}{'zmešk.':>8}  stav")
     for name in names:
         s = state.trader_stats.get(name)
         if s is None:
-            s_copied = s_skipped = s_closed = dumps = 0
+            s_copied = s_skipped = s_closed = dumps = missed = 0
             win, pnl = "-", 0.0
         else:
             s_copied, s_skipped, s_closed = s.copied, s.skipped, s.closed
             win = "-" if s.winrate is None else f"{s.winrate * 100:.0f} %"
             pnl = s.pnl_sol
             dumps = s.quick_dumps
+            missed = s.missed_exits
         enabled = next((t.enabled for t in cfg.traders if t.name == name), False)
         status = ("POZASTAVEN: " + state.paused_traders[name]) if name in state.paused_traders else (
             "sleduji" if enabled else "vypnutý v configu")
-        print(f"{name:<12}{s_copied:>7}{s_skipped:>9}{s_closed:>8}{win:>8}{pnl:>+10.4f}{dumps:>8}  {status}")
+        print(f"{name:<12}{s_copied:>7}{s_skipped:>9}{s_closed:>8}{win:>8}{pnl:>+10.4f}{dumps:>8}{missed:>8}  {status}")
 
 
 def write_request(cfg, action: str, **data) -> Path:

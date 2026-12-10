@@ -43,6 +43,8 @@ class SwapSignal:
     sell_fraction: float = 0.0  # jakou část své pozice trader prodal (0–1)
     bonding_curve: bool = False  # obchod šel přes bonding curve launchpadu (token ještě nemá pool)
     cash_before: float | None = None  # kolik měl trader před obchodem v měně obchodu (SOL nebo USD)
+    trader_balance_after: int | None = None  # kolik tokenu trader držel po transakci (surové jednotky)
+    outflow: bool = False  # tokeny odešly bez platby (převod jinam, výměna za jiný token, pálení)
 
     @property
     def sol_amount(self) -> float | None:
@@ -150,6 +152,7 @@ def parse_swap(tx: dict, wallet: str, signature: str | None = None) -> SwapSigna
         quote=quote,
         bonding_curve=not BONDING_CURVE_PROGRAMS.isdisjoint(_all_keys(tx)),
         cash_before=sol_before if quote == "SOL" else stable_before,
+        trader_balance_after=post.get(mint, (0, decimals))[0],
     )
     if delta > 0 and quote_delta < 0:
         return SwapSignal(side="buy", token_amount_raw=delta, quote_amount=-quote_delta, **common)
@@ -164,3 +167,31 @@ def parse_swap(tx: dict, wallet: str, signature: str | None = None) -> SwapSigna
             **common,
         )
     return None  # např. převod tokenu bez platby
+
+
+def token_balance_changes(tx: dict, wallet: str, mints: set[str]) -> dict[str, tuple[int, int, int]]:
+    """mint -> (zůstatek před, po, decimals) pro sledované tokeny, jejichž zůstatek
+    peněženky transakce změnila. Neúspěšná transakce nic nemění."""
+    meta = tx.get("meta") or {}
+    if meta.get("err") is not None or not mints:
+        return {}
+    pre = _owner_token_balances(meta.get("preTokenBalances"), wallet)
+    post = _owner_token_balances(meta.get("postTokenBalances"), wallet)
+    out = {}
+    for mint in mints:
+        pre_amt, dec = pre.get(mint, (0, None))
+        post_amt, dec2 = post.get(mint, (0, None))
+        if pre_amt != post_amt:
+            out[mint] = (pre_amt, post_amt, dec if dec is not None else dec2)
+    return out
+
+
+def parse_token_outflow(tx: dict, wallet: str, mints: set[str]) -> list[tuple[str, float, int, int]]:
+    """Sledované tokeny, kterých peněženka v transakci ubylo, aniž by to byl prodej za
+    SOL/USDC (převod do jiné peněženky, výměna za jiný token, pálení, prodej, kde peníze
+    dorazily jinam). Vrací [(mint, podíl 0–1, kolik zůstalo, decimals)]."""
+    out = []
+    for mint, (pre_amt, post_amt, decimals) in token_balance_changes(tx, wallet, mints).items():
+        if pre_amt > 0 and post_amt < pre_amt:
+            out.append((mint, min(1.0, (pre_amt - post_amt) / pre_amt), post_amt, decimals))
+    return out

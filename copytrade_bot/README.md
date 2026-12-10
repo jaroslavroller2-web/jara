@@ -337,9 +337,12 @@ a strop 30 %.
 | `max_open_positions`, `max_total_pct`, `max_total_sol` | strop na počet pozic (výchozí 5), na podíl účtu v pozicích (výchozí 30 %) a na celkem vložené SOL |
 | `sol_reserve` | kolik SOL nechat vždy na poplatky a prodeje (výchozí 0.05) |
 | `take_profit_x`, `take_profit_sell_pct` | profi „vybrat vklad“: při 2x prodat 50 % pozice, zbytek jede zdarma. Pak dál kopíruje prodeje tradera |
-| `stop_loss_pct` | pojistka: při ztrátě tolika % (výchozí 60) prodat vše. Hlavně pro případ, že trader prodá jinde nebo tokeny přesune a bot to neuvidí |
+| `stop_loss_pct` | pojistka: při ztrátě tolika % (výchozí 60) prodat vše. Hlavně pro případ, že trader prodá jinde a bot to neuvidí (bez Helius RPC nejde `trader_reconcile_min`) |
 | `max_hold_hours` | pozici starší než tolik hodin (výchozí 72) prodat |
 | `write_off_hours` | když Jupiter token vůbec neprodá (po rugu nemá kam), bot to zkouší s rostoucí prodlevou (1 min … 1 h) a ozve se jen jednou. Po tolika hodinách (výchozí 24) pozici odepíše jako ztrátu, ať neblokuje limity. Tokeny zůstanou v peněžence |
+| `catchup_max_pages` | po výpadku (spánek Macu, restart, nasazení) bot dočte všechny nové transakce tradera po stránkách po 100, nejvýš tolik stránek (výchozí 8 = 800 transakcí). Staré transakce traderů, od kterých nic nedržíme, ani nestahuje (na kopii nákupu je pozdě). Když je jich víc, ozve se a hned ověří zůstatek tradera (`trader_reconcile_min`) |
+| `trader_reconcile_min` | jednou za tolik minut (výchozí 5) a hned po výpadku bot ověří na chainu, kolik tokenu trader ještě drží. Když drží nejvýš 10 % toho, co podle jeho posledního obchodu měl, prodá vše; když mu ubylo aspoň 25 %, prodá stejný podíl. Zachytí prodej v jiné peněžence, přesun tokenů nebo prodej, který proběhl, když bot neběžel. Počet je ve `status` ve sloupci „zmešk.“. Funguje jen s Helius RPC – veřejné RPC tenhle dotaz odmítá, kontrola pak spí (v logu jednou „potřebuje Helius RPC“). 0 = vypnuto |
+| `sell_on_leader_exit` | `true` (výchozí): při zmeškaném odchodu tradera (viz `trader_reconcile_min`) prodat stejný podíl. `false`: jen ohlásit, prodej nechat na tobě |
 | `use_websocket` | obchod tradera zachytit hned přes websocket (~0.5 s), ne až při další kontrole. Funguje jen s RPC, které zprávy opravdu posílá (Helius). Veřejné publicnode odběr nepotvrdí – pak bot jede dotazováním každé 2 s a napíše to do logu |
 | `priority_fee_mode` | `dynamic` (výchozí): poplatek odhadne Jupiter podle aktuálního provozu, se stropem `priority_fee_max_lamports`. `jito`: tip validátorům přes Jito, transakce jde i do Jito block engine (rychlejší při návalu). `fixed`: pevný `priority_fee_lamports` |
 | `max_daily_loss_sol` | denní limit ztráty: když realizovaná ztráta za dnešek (místní čas) dosáhne tolika SOL, bot do půlnoci nekupuje. Prodeje kopíruje dál. Počítá jen uzavřené obchody, ne propad otevřených pozic |
@@ -397,8 +400,13 @@ Doporučená pravidla odtud:
 - **Vždycky kupuješ dráž než trader.** Kupuješ až po něm, takže kus růstu mu
   zaplatíš ty. U velkých jmen je navíc za ním stovky dalších kopírovacích botů.
   Papírový režim ukáže, kolik tě to reálně stojí.
-- **Trader může tokeny přesunout do jiné peněženky a prodat tam.** Bot takový prodej
-  neuvidí a pozice zůstane otevřená. Kontroluj `status` a staré pozice prodej ručně.
+- **Trader může tokeny přesunout do jiné peněženky a prodat tam.** Bot pozná, že tokeny
+  z jeho peněženky odešly bez prodeje (převod, výměna za jiný token, prodej, kde peníze
+  dorazily jinam), a prodá stejný podíl („🔴 … poslal … pryč bez prodeje“). Může to být
+  i falešný poplach (přesun do lockeru nebo do jeho druhé peněženky) – bot radši prodá.
+  S Helius RPC navíc každých 5 min ověří, že trader token pořád drží (`trader_reconcile_min`),
+  a tak chytí i prodej, který proběhl, když bot neběžel. S veřejným RPC tahle kontrola nejde –
+  kontroluj `status` a staré pozice prodej ručně.
 - **Trader prodávající za USDC:** prodej se zkopíruje (bot prodá za SOL), ale filtr
   `min_trader_buy_sol` platí jen pro nákupy za SOL.
 - **Rug pully:** token může jít během vteřin na nulu a trader to nemusí stihnout taky.

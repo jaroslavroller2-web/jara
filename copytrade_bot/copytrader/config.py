@@ -28,6 +28,9 @@ class Config:
     poll_interval_sec: float = 2.0
     ws_url: str | None = None  # websocket pro okamžité zachycení obchodu; None = odvodit z rpc_url
     use_websocket: bool = True
+    catchup_max_pages: int = 8  # po výpadku dočíst nejvýš tolik stránek po 100 transakcích na tradera
+    trader_reconcile_min: float = 5.0  # jak často ověřit, že trader naše tokeny ještě drží (jen Helius), 0 = vypnuto
+    sell_on_leader_exit: bool = True  # trader token nedrží, ale prodej jsme neviděli: prodat stejný podíl (false = jen hlásit)
 
     # Velikost a filtry nákupů
     position_pct: float = 5.0  # nákup = tolik % aktuálního kapitálu (volné SOL + v pozicích), 0 = pevně buy_amount_sol
@@ -154,6 +157,8 @@ def load_config(path: str | Path = "config.yaml") -> Config:
         else:
             raise SystemExit(f"buy_amount_sol ({cfg.buy_amount_sol:g}) je strop nákupu a nesmí být menší než "
                              f"min_buy_sol ({cfg.min_buy_sol:g}) – bot by nekoupil nikdy")
+    if cfg.catchup_max_pages < 1:
+        raise SystemExit("catchup_max_pages musí být aspoň 1")
     if cfg.mode not in ("paper", "live"):
         raise SystemExit("mode musí být 'paper' nebo 'live'")
     if cfg.is_live and not cfg.private_key:

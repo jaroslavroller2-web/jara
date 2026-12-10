@@ -7,6 +7,7 @@ rpc_url: https://solana-rpc.publicnode.com   # zdarma, drží jen ~1,5 dne histo
 jupiter_url: https://lite-api.jup.ag/swap/v1
 poll_interval_sec: 2          # jak často kontrolovat peněženky (když websocket nejde)
 use_websocket: true           # obchod tradera zachytit hned (~0.5 s) místo čekání na další kontrolu
+catchup_max_pages: 8          # po výpadku (spánek Macu, restart) dočíst až 8 × 100 transakcí na tradera, ať žádný prodej nepropadne
 
 # --- Nákupy ---
 position_pct: 5               # každý nákup = 5 % aktuálního účtu (1 SOL účet -> 0.05 SOL). Po ztrátách se sám zmenší. 0 = pevně buy_amount_sol
@@ -44,6 +45,8 @@ take_profit_x: 2.0            # při 2x prodat část ("vybrat vklad"). 0 = vypn
 take_profit_sell_pct: 50      # kolik % pozice při take_profit_x prodat (50 % při 2x = vklad zpět, zbytek zdarma)
 stop_loss_pct: 60             # pojistka: při ztrátě 60 % prodat vše (i když bot prodej tradera nezachytí). 0 = vypnuto
 max_hold_hours: 72            # pozici starší než 72 h prodat (zapomenuté / přesunuté tokeny). 0 = vypnuto
+trader_reconcile_min: 5       # každých 5 min ověřit, že trader naše tokeny ještě drží (prodej jinde / přesun / výpadek). Jen s Helius RPC. 0 = vypnuto
+sell_on_leader_exit: true     # trader token nedrží, ale prodej bot neviděl: prodat stejný podíl. false = jen ohlásit
 exit_check_sec: 15            # jak často kontrolovat ceny otevřených pozic
 max_drawdown_pct: 40          # kapitál (volné SOL + v pozicích) klesl o 40 % od startu = nekupovat, ozvat se. 0 = vypnuto
 heartbeat_hours: 24           # jednou denně zpráva „bot běží“ se souhrnem (na serveru poznáš, že nespadl)

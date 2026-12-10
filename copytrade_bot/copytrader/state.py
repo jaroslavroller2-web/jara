@@ -56,6 +56,11 @@ class Position:
     dump_check_pending: bool = False  # „rychlý prodej“ se vyhodnotí, až se náš prodej zaúčtuje
     pending_trader_sig: str = ""  # prodej tradera, kvůli kterému běží nepotvrzený prodej
     trader_sell_sigs: list[str] = field(default_factory=list)  # už zpracované prodeje tradera (po restartu ne znovu)
+    # Kolik tokenu trader podle posledního viděného obchodu drží (pro kontrolu zůstatku tradera).
+    trader_token_raw: int | None = None
+    # Zůstatek tradera, podle kterého kontrola zůstatku už prodala: jeho prodeje, které dorazí
+    # později a skončí na stejném nebo vyšším zůstatku, jsou už zpracované (neprodat dvakrát).
+    reconciled_balance: int | None = None
 
     def remember_trader_sell(self, sig: str) -> None:
         if sig and sig not in self.trader_sell_sigs:
@@ -229,6 +234,7 @@ class TraderScore:
     loss_base_sol: float = 0.0  # pnl_sol v okamžiku posledního unpause (limit ztráty se měří od něj)
     quick_dumps: int = 0  # kolikrát trader prodal hned po naší kopii a my prodělali (celkem)
     recent_exits: list[bool] = field(default_factory=list)  # posledních 10 kopií: byl to rychlý prodej?
+    missed_exits: int = 0  # kolikrát trader z naší pozice odešel a bot jeho prodej nezachytil (kontrola zůstatku)
 
     def note_exit(self, quick_dump: bool) -> int:
         """Zapíše, jak trader z kopírované pozice poprvé prodal; vrátí počet rychlých z posledních 10."""
