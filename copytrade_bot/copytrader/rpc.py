@@ -130,6 +130,14 @@ class SolanaRpc:
         res = self.call("getBalance", [address, {"commitment": "confirmed"}])
         return int(res["value"])
 
+    def get_slot(self, retries: int | None = 1) -> int:
+        return int(self.call("getSlot", [{"commitment": "confirmed"}], retries=retries))
+
+    def get_block_time(self, slot: int, retries: int | None = 0) -> int | None:
+        """Unixový čas bloku (None = RPC ho nezná)."""
+        res = self.call("getBlockTime", [slot], retries=retries)
+        return None if res is None else int(res)
+
     def get_token_balance(self, owner: str, mint: str, retries: int | None = None) -> int:
         """Součet surových jednotek daného tokenu ve všech token účtech vlastníka."""
         res = self.call(

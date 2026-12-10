@@ -65,6 +65,7 @@ cat <<MSG
 Hotovo. Další kroky:
   1) nano $BOT/.env          – doplň RPC_URL (Helius) a Telegram (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
      Privátní klíč NEDÁVEJ – bot je v papírovém režimu (mode: paper v config.yaml).
+     Doporučeno: HEALTHCHECK_URL z healthchecks.io (zdarma) – ozve se, když bot spadne (README: Hlídání provozu).
   2) systemctl start copytrader
   3) journalctl -u copytrader -f      – co bot dělá (Ctrl+C ukončí jen výpis, bot běží dál)
   4) cd $BOT && sudo -u copytrader $APP/.venv/bin/python -m copytrader status

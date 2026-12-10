@@ -8,7 +8,8 @@ import logging
 import os
 import re
 
-SECRET_ENV_VARS = ("SOLANA_PRIVATE_KEY", "TELEGRAM_BOT_TOKEN", "JUPITER_API_KEY", "X_BEARER_TOKEN")
+SECRET_ENV_VARS = ("SOLANA_PRIVATE_KEY", "TELEGRAM_BOT_TOKEN", "JUPITER_API_KEY", "X_BEARER_TOKEN",
+                   "HEALTHCHECK_URL")
 MASK = "[skryto]"
 
 _QUERY_KEY = re.compile(
@@ -56,7 +57,7 @@ class RedactingFilter(logging.Filter):
 
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
-LOG_DATEFMT = "%H:%M:%S"
+LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"  # s datem: log ze souboru / journalctl jde dohledat podle dne
 
 
 def install_log_redaction(logger: logging.Logger | None = None) -> None:

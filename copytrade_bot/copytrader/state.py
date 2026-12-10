@@ -104,6 +104,12 @@ class State:
     drawdown_notified: bool = False
     applied_requests: list[str] = field(default_factory=list)  # id provedených požadavků z příkazové řádky
     halted: str | None = None  # nákupy zastavené (příkaz halt / pojistka), prodeje běží dál
+    last_alive: float | None = None  # kdy bot naposledy prokazatelně běžel (výpadky v outages.csv)
+    clean_shutdown: bool = False  # bot skončil řádně (stop/Ctrl+C) – výpadek po něm je restart, ne pád
+    duplicates: int = 0  # kolikrát bot koupil podruhé na stejný obchod tradera
+    # Podpisy nákupů tradera u pozic uzavřených za posledních 24 h (podpis -> kdy) – pro odhalení
+    # dvojitého nákupu na stejný signál.
+    recent_entry_sigs: dict[str, float] = field(default_factory=dict)
     # Neukládá se: state.json byl poškozený a načetla se záloha – bot to po startu jednou oznámí.
     recovery_note: str = field(default="", compare=False)
     _rotate_backup: bool = field(default=True, repr=False, compare=False)
@@ -178,6 +184,10 @@ class State:
             drawdown_notified=raw.get("drawdown_notified", False),
             applied_requests=raw.get("applied_requests", []),
             halted=str(halted) if halted else None,
+            last_alive=raw.get("last_alive"),
+            clean_shutdown=bool(raw.get("clean_shutdown", False)),
+            duplicates=int(raw.get("duplicates", 0) or 0),
+            recent_entry_sigs=raw.get("recent_entry_sigs") or {},
         )
 
     def save(self) -> None:
@@ -201,6 +211,10 @@ class State:
                 "drawdown_notified": self.drawdown_notified,
                 "applied_requests": self.applied_requests,
                 "halted": self.halted,
+                "last_alive": self.last_alive,
+                "clean_shutdown": self.clean_shutdown,
+                "duplicates": self.duplicates,
+                "recent_entry_sigs": self.recent_entry_sigs,
             },
             indent=2,
         )

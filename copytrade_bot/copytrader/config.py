@@ -75,6 +75,14 @@ class Config:
     max_hold_hours: float = 72.0  # pozici starší než tolik hodin prodat, 0 = vypnuto
     exit_check_sec: float = 15.0  # jak často kontrolovat ceny otevřených pozic
 
+    # Hlídání, že bot žije (viz README, Hlídání provozu)
+    healthcheck_ping_sec: float = 60.0  # jak často pingnout HEALTHCHECK_URL (z .env), když bot běží
+    stall_alert_sec: float = 300.0  # tolik s bez postupu smyčky = „🧊 Bot se zasekl“, 0 = vypnuto
+    rpc_down_alert_sec: float = 180.0  # RPC tolik s nefunguje u všech traderů = oznámení, 0 = vypnuto
+    gap_alert_sec: float = 120.0  # bot tolik s nejel (spánek, zaseknutí, restart) = oznámení a dohledání
+    max_clock_skew_sec: float = 10.0  # hodiny počítače se liší od blockchainu o víc = upozornit, 0 = vypnuto
+    prevent_mac_sleep: bool = True  # na Macu spustit caffeinate, aby počítač neusnul, dokud bot běží
+
     # X (Twitter) – kolik se o tokenu píše, kontrola až po nákupu (placené API, ~0.05 $ za kontrolu)
     x_max_results: int = 10  # kolik příspěvků max načíst (10–100), každý stojí ~0.005 $
     x_lookback_min: int = 60  # za jak dlouhou dobu zpět hledat
@@ -95,6 +103,7 @@ class Config:
     telegram_chat_id: str | None = None
     jupiter_api_key: str | None = None
     x_bearer_token: str | None = None
+    healthcheck_url: str | None = None  # HEALTHCHECK_URL, např. https://hc-ping.com/<uuid>
 
     # Které položky config.yaml výslovně nastavuje (pro upozornění na odvážnější nastavení)
     explicit_keys: frozenset = field(default_factory=frozenset, repr=False)
@@ -142,6 +151,10 @@ def load_config(path: str | Path = "config.yaml") -> Config:
     cfg.telegram_chat_id = os.environ.get("TELEGRAM_CHAT_ID") or None
     cfg.jupiter_api_key = os.environ.get("JUPITER_API_KEY") or None
     cfg.x_bearer_token = os.environ.get("X_BEARER_TOKEN") or None
+    cfg.healthcheck_url = (os.environ.get("HEALTHCHECK_URL") or "").strip() or None
+    if cfg.healthcheck_url and not cfg.healthcheck_url.startswith(("https://", "http://")):
+        log.warning("HEALTHCHECK_URL musí začínat https:// – ping na healthcheck je vypnutý")
+        cfg.healthcheck_url = None
 
     if cfg.priority_fee_mode not in ("dynamic", "fixed", "jito"):
         raise SystemExit("priority_fee_mode musí být 'dynamic', 'fixed' nebo 'jito'")
@@ -167,6 +180,14 @@ def load_config(path: str | Path = "config.yaml") -> Config:
         raise SystemExit("live_bankroll_sol musí být kladné")
     if cfg.catchup_max_pages < 1:
         raise SystemExit("catchup_max_pages musí být aspoň 1")
+    if cfg.max_clock_skew_sec != 0 and cfg.max_clock_skew_sec < 10:
+        raise SystemExit("max_clock_skew_sec musí být 0 (vypnuto) nebo aspoň 10 – čas posledního bloku "
+                         "je o 1–2 s pozadu, menší práh by hlásil planě")
+    if cfg.healthcheck_ping_sec < 10:
+        raise SystemExit("healthcheck_ping_sec musí být aspoň 10")
+    for key in ("stall_alert_sec", "rpc_down_alert_sec", "gap_alert_sec"):
+        if getattr(cfg, key) < 0:
+            raise SystemExit(f"{key} nesmí být záporné")
     if cfg.mode not in ("paper", "live"):
         raise SystemExit("mode musí být 'paper' nebo 'live'")
     if cfg.is_live and not cfg.private_key:

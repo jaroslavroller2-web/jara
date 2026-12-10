@@ -55,6 +55,14 @@ paper_tx_cost_sol: 0.002      # papír: odečíst poplatek za každou transakci 
 paper_fill_delay_sec: 3       # papír kotuje znovu po 3 s jako reálné přistání transakce; až poběží live, nastav podle mediánu fill_delay_s (trades.csv). Bot po tu dobu stojí. 0 = vypnuto
 write_off_hours: 24           # token, který Jupiter 24 h vůbec neprodá (rug), odepsat jako ztrátu, ať neblokuje limity
 
+# --- Hlídání, že bot žije (README: Hlídání provozu) ---
+healthcheck_ping_sec: 60      # jak často pingnout HEALTHCHECK_URL z .env (healthchecks.io zdarma) – když pingy přestanou, ozve se služba sama
+stall_alert_sec: 300          # smyčka stojí 5 min (zaseknutá síť) = „🧊 Bot se zasekl“ a výpis do logu. 0 = vypnuto
+rpc_down_alert_sec: 180       # RPC 3 min nejde u žádného tradera = „📡 RPC nefunguje“ (obchody traderů bot nevidí). 0 = vypnuto
+gap_alert_sec: 120            # bot nejel víc než 2 min (spánek Macu, zaseknutí, restart) = oznámení, hned stop lossy a dohledání. 0 = vypnuto
+max_clock_skew_sec: 10        # hodiny počítače se liší od blockchainu o víc než 10 s = upozornit (min 10, 0 = vypnuto)
+prevent_mac_sleep: true       # na Macu spustit caffeinate, aby počítač neusnul, dokud bot běží (víko zavřené na baterii ho uspí i tak)
+
 # --- X (Twitter) – jen s X_BEARER_TOKEN v .env, jinak se nic neplatí ---
 x_max_results: 10             # kolik příspěvků načíst při kontrole po nákupu (10–100, ~0.005 $ za příspěvek)
 x_lookback_min: 60            # hledat příspěvky za posledních tolik minut

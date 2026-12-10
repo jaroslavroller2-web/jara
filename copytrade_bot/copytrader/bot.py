@@ -13,7 +13,10 @@ from typing import Callable
 from .config import Config, Trader, bankroll_warning, risky_settings
 from .dexscreener import DexScreener, DexScreenerError
 from .executor import PendingTx, Unsellable, BaseExecutor, SkipTrade, SwapFailed
+from .liveness import (MIN_CLOCK_SKEW_SEC, SLEEP_DRIFT_SEC, UptimeLog, ping_healthcheck, record_outage,
+                       sd_notify, thread_stacks, uptime_summary)
 from .notify import Notifier
+from .redact import redact
 from .parser import LAMPORTS_PER_SOL, SwapSignal, parse_swap, parse_token_outflow, token_balance_changes
 from .rpc import RpcError, SolanaRpc
 from .rugcheck import mint_risks, top_holders_pct
@@ -31,6 +34,12 @@ RECONCILE_DROP_PCT = 25  # zůstatek klesl aspoň o tolik % = prodat stejný pod
 # (rozdíl hodin chainu a počítače). Prodej, který tím přehlédneme, zachytí další kontrola.
 RECONCILE_CLOCK_SLACK_SEC = 15
 MIN_POLL_GAP_SEC = 0.5  # i při záplavě zpráv z websocketu se ptát nejvýš 2x za sekundu
+JUP_DOWN_ALERT_SEC = 600  # Jupiter tolik s nedal cenu žádné otevřené pozici = oznámení
+CLOCK_CHECK_SEC = 6 * 3600  # jak často porovnat hodiny počítače s blockchainem
+ALIVE_SAVE_SEC = 60  # jak často uložit state.last_alive (přesnost začátku výpadku)
+UPTIME_FLUSH_SEC = 600  # jak často zapsat state/uptime.json
+DUPLICATE_WINDOW_SEC = 24 * 3600  # dvojitý nákup hlídat i u pozic uzavřených za tolik s
+WATCHDOG_PING_SEC = 1.0  # systemd watchdog nejvýš jednou za sekundu
 
 
 def short(mint: str) -> str:
@@ -83,6 +92,7 @@ class CopyBot:
         now: Callable[[], float] = time.time,
         dex: DexScreener | None = None,
         x: XClient | None = None,
+        mono: Callable[[], float] = time.monotonic,
     ):
         self.cfg = cfg
         self.rpc = rpc
@@ -101,6 +111,23 @@ class CopyBot:
         self.skipped_old = 0  # staré transakce bez naší pozice, které jsme ani nestahovali
         self.stop = threading.Event()  # SIGTERM: dokončit rozdělanou práci a skončit
         executor.on_signed = self._on_signed
+        # --- hlídání, že bot žije (liveness.py) ---
+        self.mono = mono  # monotónní čas: neběží, když počítač spí -> pozná spánek od zaseknutí
+        self.uptime = UptimeLog(cfg.state_dir)
+        self.step = "start"  # co bot právě dělá (do hlášení o zaseknutí)
+        self.beat_wall, self.beat_mono = now(), mono()  # poslední postup práce
+        self._health_lock = threading.Lock()
+        self._stalled: float | None = None  # beat_mono, u kterého přišlo hlášení o zaseknutí
+        self._pending_gap: dict | None = None  # výpadek zjištěný v _beat, vyřídí ho smyčka
+        self._watchdog_at = -1e18
+        self.rpc_fail_since: float | None = None  # od kdy RPC nejde u žádného tradera
+        self.rpc_error = ""
+        self._rpc_alerted = False
+        self._jup_fail_since: float | None = None  # od kdy Jupiter nedal cenu žádné pozici
+        self._jup_alerted = False
+        self.tx_processed = 0  # zpracované transakce traderů (pro souhrn po výpadku)
+        self.trader_sells_copied = 0
+        self.http_get = None  # pro testy: náhrada requests.get u pingu na healthcheck
 
     @property
     def traders(self) -> list[Trader]:
@@ -108,14 +135,22 @@ class CopyBot:
 
     # --- sledování -------------------------------------------------------
 
-    def poll_once(self) -> None:
+    def poll_once(self) -> tuple[int, int]:
+        """Projde nové transakce všech traderů. Vrací (ok, failed): u kolika traderů se
+        dotaz povedl / nepovedl – když nejde žádný, nefunguje RPC (oznámení v _after_poll)."""
+        ok = failed = 0
         for trader in self.traders:
             if self.stop.is_set():
-                return
+                break
+            self._beat(f"sledování {trader.name}")
             try:
                 self._poll_trader(trader)
+                ok += 1
             except Exception as exc:  # jeden trader nesmí shodit celého bota
+                failed += 1
+                self.rpc_error = redact(exc)[:200]
                 log.error("Chyba při sledování %s: %s", trader.name, exc)
+        return ok, failed
 
     def _new_signatures(self, trader: Trader, last: str) -> tuple[list[dict], bool]:
         """Všechny transakce tradera novější než `last` (od nejnovější), po stránkách.
@@ -161,6 +196,8 @@ class CopyBot:
             if self.stop.is_set():  # zbytek dočte po restartu (last_signatures je uložené)
                 return False
             sig = item["signature"]
+            self._beat(f"transakce {trader.name} {sig[:8]}")
+            self.tx_processed += 1
             if item.get("err") is None:
                 held = self._held_mints(trader)
                 block_time = item.get("blockTime")
@@ -333,6 +370,24 @@ class CopyBot:
                       trader_balance: int | None = None, trader_price: float | None = None,
                       detect_delay: float | None = None, trader_block_time: float | None = None) -> None:
         cfg = self.cfg
+        duplicate = self._is_duplicate(trader_sig)
+        existing = self.state.positions.get(mint)
+        if duplicate and existing is not None:
+            # Druhý nákup stejného tokenu na stejný signál: tokeny přičíst k pozici, ať o ně
+            # bot nepřijde (přepsáním by zapomněl první nákup).
+            existing.token_raw += fill.token_raw
+            existing.cost_sol += fill.sol
+            existing.initial_cost_sol = (existing.initial_cost_sol or 0.0) + fill.sol
+            log_trade(cfg.state_dir, {
+                "mode": cfg.mode, "side": "buy", "trader": trader_name, "mint": mint,
+                "sol": round(fill.sol, 6), "tokens": fill.token_raw / 10**decimals, "pnl_sol": "",
+                "price_source": fill.price_source, "our_signature": fill.signature or "",
+                "trader_signature": trader_sig, "note": "DVOJITÝ NÁKUP – přičteno k pozici",
+                **self._ledger("buy", existing, "pending_late" if late else "copy", fill, fill.token_raw,
+                               trader_block_time, detect_delay),
+            })
+            self._report_duplicate(trader_name, mint, trader_sig)
+            return
         pos = self.state.positions[mint] = Position(
             mint=mint,
             trader=trader_name,
@@ -368,6 +423,24 @@ class CopyBot:
         )
         if self.x and not late:  # až po nákupu a na pozadí – kopie kvůli X nečeká
             threading.Thread(target=self.report_x, args=(trader_name, mint), daemon=True).start()
+        if duplicate:
+            self._report_duplicate(trader_name, mint, trader_sig)
+
+    def _is_duplicate(self, trader_sig: str) -> bool:
+        """Na tenhle obchod tradera už bot koupil (otevřená pozice, nebo uzavřená za 24 h).
+        Prázdný podpis (nákup potvrzený později ze starší verze stavu) se nehodnotí."""
+        if not trader_sig:
+            return False
+        if any(p.trader_entry_signature == trader_sig for p in self.state.positions.values()):
+            return True
+        closed = self.state.recent_entry_sigs.get(trader_sig)
+        return closed is not None and self.now() - closed < DUPLICATE_WINDOW_SEC
+
+    def _report_duplicate(self, trader_name: str, mint: str, trader_sig: str) -> None:
+        self.state.duplicates += 1
+        self.notifier.send(f"❗ Dvojitý nákup na stejný signál ({trader_name}, {short(mint)}, obchod "
+                           f"{trader_sig[:12]}…) – zastav bota a prověř. Nové nákupy zastavuji.")
+        self.halt(f"dvojitý nákup na stejný signál ({short(mint)})")
 
     def report_x(self, trader_name: str, mint: str) -> None:
         symbol = self._symbols.get(mint)
@@ -475,6 +548,7 @@ class CopyBot:
             pnl = self.sell_position(pos, amount, full_exit, signal, note,
                                      fraction=None if full_exit else fraction, reason=reason)
         except PendingTx:  # odešlo – o výsledku rozhodne check_exits
+            self.trader_sells_copied += 1
             raise
         except SkipTrade as exc:
             if full_exit:  # exit_requested: check_exits to zkusí znovu
@@ -484,6 +558,7 @@ class CopyBot:
             pos.retry_sell_fraction = fraction
             raise SkipTrade(f"{exc} – prodej {fraction * 100:.0f} % pozice zkusím znovu při další "
                             "kontrole výstupů") from exc
+        self.trader_sells_copied += 1
         if pnl is None and pos.dump_check_pending:  # nebylo co prodat – vyhodnotit hned
             pos.dump_check_pending = False
             self.check_quick_dump(trader.name, pos, pos.trader_sold_at or self.now(), None)
@@ -583,7 +658,7 @@ class CopyBot:
         pos.exit_failures, pos.next_exit_try, pos.unsellable_since = 0, 0.0, None
         if closed:
             self.state.positions.pop(pos.mint, None)
-            self.remember_closed(pos.mint)
+            self.remember_closed(pos.mint, pos.trader_entry_signature or "")
             self.executor.after_close(pos.mint)
         self.record_pnl(pos.trader, pnl, closed, pos.realized_pnl_sol)
         if pos.dump_check_pending:  # první prodej tradera z téhle pozice – byl to „rychlý prodej“?
@@ -626,13 +701,18 @@ class CopyBot:
             "sol_usd": _g(self._sol_usd(), 5), "fee_sol": _g(fee),
         })
 
-    def remember_closed(self, mint: str) -> None:
-        """Zapamatuje si prodaný token kvůli rebuy_cooldown_min (staré záznamy zahodí)."""
+    def remember_closed(self, mint: str, trader_sig: str = "") -> None:
+        """Zapamatuje si prodaný token kvůli rebuy_cooldown_min a podpis nákupu tradera kvůli
+        odhalení dvojitého nákupu (24 h). Staré záznamy zahodí."""
         now = self.now()
         keep = max(self.cfg.rebuy_cooldown_min * 60, 0)
         self.state.closed_mints = {m: t for m, t in self.state.closed_mints.items() if now - t < keep}
         if keep:
             self.state.closed_mints[mint] = now
+        self.state.recent_entry_sigs = {s: t for s, t in self.state.recent_entry_sigs.items()
+                                        if now - t < DUPLICATE_WINDOW_SEC}
+        if trader_sig:
+            self.state.recent_entry_sigs[trader_sig] = now
 
     # --- vlastní výstupy: take profit, stop loss, max. doba držení ---------
 
@@ -649,6 +729,7 @@ class CopyBot:
                 return
             if pos.mint not in self.state.positions or self.now() < pos.next_exit_try:
                 continue
+            self._beat(f"výstup {short(pos.mint)}")
             try:
                 self._check_exit(pos)
             except PendingTx as exc:
@@ -660,6 +741,7 @@ class CopyBot:
                 self._exit_failed(pos, exc, notify=False)
             finally:
                 self.state.save()
+        self._check_jupiter_down()
 
     def _exit_failed(self, pos: Position, exc: Exception, notify: bool = True) -> None:
         """Prodej nevyšel: další pokus až po prodlevě (1, 2, 4 … max 60 min), oznámení jen poprvé."""
@@ -720,7 +802,10 @@ class CopyBot:
             return
         value = self.executor.position_value_sol(pos)  # Unsellable = Jupiter token neprodá
         if value is None:
+            if self._jup_fail_since is None:
+                self._jup_fail_since = self.now()
             return
+        self._price_ok()
         pos.unsellable_since = None  # cena se dá zjistit = token je prodejný
         multiple = value / pos.cost_sol
         if cfg.stop_loss_pct > 0 and multiple <= 1 - cfg.stop_loss_pct / 100:
@@ -741,7 +826,7 @@ class CopyBot:
         pnl = -pos.cost_sol
         pos.realized_pnl_sol += pnl
         self.state.positions.pop(pos.mint, None)
-        self.remember_closed(pos.mint)
+        self.remember_closed(pos.mint, pos.trader_entry_signature or "")
         self.record_pnl(pos.trader, pnl, True, pos.realized_pnl_sol)
         if pos.dump_check_pending:
             pos.dump_check_pending = False
@@ -842,6 +927,7 @@ class CopyBot:
         for i, pos in enumerate(todo):
             if self.stop.is_set():
                 break
+            self._beat(f"zůstatek {trader.name} {short(pos.mint)}")
             try:
                 balance = self.rpc.get_token_balance(trader.wallet, pos.mint, retries=1)
             except RpcError as exc:
@@ -1102,8 +1188,14 @@ class CopyBot:
             msg += " Pozastavení: " + ", ".join(s.paused_traders) + "."
         if s.halted:
             msg += f" Nákupy zastavené: {s.halted}."
+        self.flush_uptime()
+        msg += "\n" + self.uptime_text()
         self.notifier.send(msg)
         return msg
+
+    def uptime_text(self) -> str:
+        missed = sum(sc.missed_exits for sc in self.state.trader_stats.values())
+        return uptime_summary(self.cfg.state_dir, missed, self.state.duplicates, now=self.now())
 
     def halt(self, reason: str) -> bool:
         """Zastaví nové nákupy (prodeje a výstupy běží dál). Vydrží restart, zruší ho až
@@ -1207,6 +1299,190 @@ class CopyBot:
                 "Do půlnoci nové nákupy nekopíruji, prodeje ano."
             )
 
+    # --- hlídání, že bot žije ----------------------------------------------
+
+    def _beat(self, step: str) -> None:
+        """Bot pokročil v práci (volá se ve smyčce, u každé transakce a pozice). Pozná výpadek
+        od minulého postupu (spánek počítače, zaseknutí) a pingne systemd watchdog."""
+        now, mono = self.now(), self.mono()
+        wall_gap, mono_gap = now - self.beat_wall, mono - self.beat_mono
+        self.beat_wall, self.beat_mono, self.step = now, mono, step
+        self.state.last_alive = now
+        if mono - self._watchdog_at >= WATCHDOG_PING_SEC:
+            self._watchdog_at = mono
+            sd_notify("WATCHDOG=1")
+        with self._health_lock:
+            stalled, self._stalled = self._stalled, None
+        gap_sec = self.cfg.gap_alert_sec
+        if gap_sec > 0 and wall_gap > gap_sec:
+            slept = wall_gap - mono_gap > SLEEP_DRIFT_SEC
+            gap = self._pending_gap
+            if gap is None:
+                self._pending_gap = {"start": now - wall_gap, "end": now, "cause": "sleep" if slept else "stall",
+                                     "stalled": stalled is not None}
+            else:  # dva výpadky před vyřízením – sloučit
+                gap["end"] = now
+                gap["stalled"] = gap["stalled"] or stalled is not None
+                if slept:
+                    gap["cause"] = "sleep"
+        elif stalled is not None:
+            self.notifier.send(f"✅ Bot zase běží (zaseknutí {mono_gap / 60:.0f} min).")
+
+    def check_stall(self) -> bool:
+        """Volá vlákno hlídače: smyčka stojí déle než stall_alert_sec (monotónní čas – spánek
+        počítače se nepočítá) -> jednou oznámit a zapsat do logu, kde vlákna stojí.
+        Návrat ohlásí _beat. Vrací True, když právě oznámil."""
+        limit = self.cfg.stall_alert_sec
+        if limit <= 0:
+            return False
+        beat = self.beat_mono
+        stuck = self.mono() - beat
+        with self._health_lock:
+            if stuck <= limit or self._stalled is not None:
+                return False
+            self._stalled = beat
+        log.error("Bot se zasekl %.0f s (poslední krok: %s). Kde stojí vlákna:\n%s", stuck, self.step,
+                  thread_stacks())
+        self.notifier.send(f"🧊 Bot se zasekl: {stuck / 60:.0f} min bez průchodu smyčkou (poslední krok: "
+                           f"{self.step}). Stop lossy teď nefungují.")
+        return True
+
+    def rpc_down(self) -> bool:
+        return (self.rpc_fail_since is not None and self.cfg.rpc_down_alert_sec > 0
+                and self.now() - self.rpc_fail_since >= self.cfg.rpc_down_alert_sec)
+
+    def ping_healthcheck(self) -> bool:
+        """Ping dead-man's switch (HEALTHCHECK_URL), jen když smyčka nestojí; při výpadku RPC
+        /fail. Když bot spadne, zasekne se nebo počítač spí, pingy přestanou a služba
+        (healthchecks.io) pošle upozornění sama. Vrací True = ping odeslán."""
+        url = self.cfg.healthcheck_url
+        if not url:
+            return False
+        if self.cfg.stall_alert_sec > 0 and self.mono() - self.beat_mono >= self.cfg.stall_alert_sec:
+            return False
+        return ping_healthcheck(url, fail=self.rpc_down(), http_get=self.http_get)
+
+    def _after_poll(self, ok: int, failed: int) -> None:
+        """Výpadek RPC: u žádného tradera nešlo načíst transakce. Oznámení jednou po
+        rpc_down_alert_sec, pak jednou návrat. Zároveň počítá minuty provozu (uptime.json)."""
+        now = self.now()
+        if failed and not ok:
+            self.uptime.mark(now, "rpc_error_min")
+            if self.rpc_fail_since is None:
+                self.rpc_fail_since = now
+            if self.rpc_down() and not self._rpc_alerted:
+                self._rpc_alerted = True
+                self.notifier.send(f"📡 RPC {(now - self.rpc_fail_since) / 60:.0f} min nefunguje "
+                                   f"({self.rpc_error}). Obchody traderů teď nevidím; prodeje podle ceny "
+                                   "(Jupiter) běží.")
+        elif ok:
+            if self._rpc_alerted:
+                self.notifier.send(f"📡 RPC zase funguje (výpadek {(now - self.rpc_fail_since) / 60:.0f} min).")
+            self.rpc_fail_since, self._rpc_alerted = None, False
+            self.uptime.mark(now, "alive_min")
+
+    def _price_ok(self) -> None:
+        if self._jup_alerted and self._jup_fail_since is not None:
+            self.notifier.send(f"💱 Jupiter zase dává ceny (výpadek {(self.now() - self._jup_fail_since) / 60:.0f} min).")
+        self._jup_fail_since, self._jup_alerted = None, False
+
+    def _check_jupiter_down(self) -> None:
+        """Jupiter nedal cenu žádné otevřené pozici JUP_DOWN_ALERT_SEC – stop loss a take profit
+        teď nefungují. Oznámit jednou."""
+        if not self.state.positions:
+            self._jup_fail_since, self._jup_alerted = None, False
+            return
+        since = self._jup_fail_since
+        if since is None or self._jup_alerted or self.now() - since < JUP_DOWN_ALERT_SEC:
+            return
+        self._jup_alerted = True
+        self.notifier.send(f"💱 Jupiter {(self.now() - since) / 60:.0f} min nedává ceny ({len(self.state.positions)} "
+                           "pozic). Stop loss a take profit teď nefungují; prodeje po traderovi zkouším dál.")
+
+    def take_gap(self) -> dict | None:
+        """Výpadek zjištěný v _beat: zapsat do outages.csv a oznámit. Vrací ho (smyčka pak hned
+        zkontroluje výstupy, zůstatky traderů a pošle souhrn), jinak None."""
+        gap, self._pending_gap = self._pending_gap, None
+        if gap is None:
+            return None
+        minutes = (gap["end"] - gap["start"]) / 60
+        record_outage(self.cfg.state_dir, gap["start"], gap["end"], gap["cause"])
+        if gap["stalled"]:
+            self.notifier.send(f"✅ Bot zase běží (zaseknutí {minutes:.0f} min). Dohledávám zmeškané obchody…")
+        else:
+            why = "počítač spal" if gap["cause"] == "sleep" else "zaseknutí/výpadek"
+            self.notifier.send(f"😴 Bot {minutes:.0f} min nejel ({why}). Dohledávám zmeškané obchody…")
+        return gap
+
+    def check_restart_gap(self) -> dict | None:
+        """Při startu: bot naposledy běžel před víc než gap_alert_sec -> řádek do outages.csv
+        (restart = řádně ukončený, crash = pád / vypnutí bez ukončení) a oznámení."""
+        last, clean = self.state.last_alive, self.state.clean_shutdown
+        now = self.now()
+        if not last or self.cfg.gap_alert_sec <= 0 or now - last <= self.cfg.gap_alert_sec:
+            return None
+        cause = "restart" if clean else "crash"
+        record_outage(self.cfg.state_dir, last, now, cause)
+        why = "restart" if clean else "pád nebo vypnutí bez ukončení"
+        self.notifier.send(f"😴 Bot {(now - last) / 60:.0f} min nejel ({why}). Dohledávám zmeškané obchody…")
+        return {"start": last, "end": now, "cause": cause, "stalled": False}
+
+    def check_clock(self) -> float | None:
+        """Porovná hodiny počítače s časem posledního bloku. Rozdíl nad max_clock_skew_sec
+        rozbije kontrolu stáří obchodu (max_copy_delay_sec) a rychlých prodejů. Vrací rozdíl
+        v s (kladný = počítač jde napřed), None = nejde zjistit (nevadí)."""
+        limit = self.cfg.max_clock_skew_sec
+        if limit <= 0:
+            return None
+        try:
+            slot = self.rpc.get_slot()
+            block_time = None
+            for back in (0, 2, 5):  # nejnovější blok RPC někdy ještě „nemá“
+                try:
+                    block_time = self.rpc.get_block_time(slot - back)
+                except RpcError:
+                    continue
+                if block_time:
+                    break
+        except Exception as exc:  # kontrola je jen pomocná
+            log.debug("Čas blockchainu teď nejde zjistit: %s", redact(exc))
+            return None
+        if not block_time:
+            return None
+        skew = self.now() - block_time
+        if abs(skew) > max(limit, MIN_CLOCK_SKEW_SEC):
+            self.notifier.send(
+                f"⏰ Hodiny počítače se liší od blockchainu o {skew:+.0f} s – kontrola stáří obchodu a rychlých "
+                "prodejů nebude sedět. Mac: Nastavení › Obecné › Datum a čas › nastavit automaticky; "
+                "VPS: timedatectl set-ntp true."
+            )
+        return skew
+
+    def flush_uptime(self) -> None:
+        try:
+            self.uptime.flush(self.now())
+        except Exception as exc:  # statistika nesmí bota shodit
+            log.warning("uptime.json nejde uložit: %s", exc)
+
+    def mark_clean_shutdown(self) -> None:
+        """Řádné ukončení (SIGTERM, Ctrl+C): výpadek do dalšího startu je restart, ne pád."""
+        self.flush_uptime()
+        self.state.last_alive = self.now()
+        self.state.clean_shutdown = True
+        self.state.save()
+
+    def _background(self, every: float, tick: Callable[[], object], done: threading.Event) -> threading.Thread:
+        def loop():
+            while not done.wait(every):
+                try:
+                    tick()
+                except Exception as exc:  # vlákno hlídače nesmí umřít
+                    log.warning("Hlídání běhu: %s", redact(exc))
+
+        t = threading.Thread(target=loop, daemon=True, name=getattr(tick, "__name__", "hlídač"))
+        t.start()
+        return t
+
     # --- smyčka ----------------------------------------------------------
 
     def run_forever(self) -> None:
@@ -1217,15 +1493,29 @@ class CopyBot:
         )
         for note in self.startup_notices():
             self.notifier.send(note)
+        catchup = self.check_restart_gap()  # po prvním kole pošle souhrn dohledání
+        self.beat_wall, self.beat_mono = self.now(), self.mono()
+        self.state.last_alive, self.state.clean_shutdown = self.now(), False  # od teď by výpadek byl pád
+        self.state.save()
+        self.check_clock()
+        last_clock = self.now()
         wake = threading.Event()
         watcher = None
         if cfg.use_websocket:
             watcher = TradeWatcher(cfg.ws_url or ws_url_from_rpc(cfg.rpc_url),
                                    [t.wallet for t in self.traders], wake)
             watcher.start()
+        done = threading.Event()  # konec vláken hlídače
+        if cfg.stall_alert_sec > 0:
+            self._background(min(30.0, max(1.0, cfg.stall_alert_sec / 5)), self.check_stall, done)
+        if cfg.healthcheck_url:
+            self.ping_healthcheck()  # hned po startu
+            self._background(cfg.healthcheck_ping_sec, self.ping_healthcheck, done)
         last_exit_check = 0.0
         last_reconcile = 0.0  # hned po startu: mezitím mohl trader prodat
         last_heartbeat = self.now()
+        last_alive_save = last_uptime_flush = self.now()
+        force_reconcile = catchup is not None
 
         def on_term(signum, frame):  # systemctl stop/restart: dokončit rozdělaný obchod, uložit, skončit
             log.info("Signál %s – končím po dokončení rozdělané práce", signum)
@@ -1234,27 +1524,53 @@ class CopyBot:
 
         if threading.current_thread() is threading.main_thread():
             signals.signal(signals.SIGTERM, on_term)
-        while not self.stop.is_set():
-            started = time.monotonic()
-            wake.clear()
-            self.apply_requests()
-            self.poll_once()
-            if self.now() - last_exit_check >= cfg.exit_check_sec:
-                self.check_exits()
-                last_exit_check = self.now()
-            if cfg.trader_reconcile_min > 0 and self.now() - last_reconcile >= cfg.trader_reconcile_min * 60:
-                self.reconcile_all()
-                last_reconcile = self.now()
-            if cfg.heartbeat_hours > 0 and self.now() - last_heartbeat >= cfg.heartbeat_hours * 3600:
-                self.heartbeat()
-                last_heartbeat = self.now()
-            # Dotazování běží vždy v pravidelném tempu, websocket nás jen probudí dřív.
-            interval = min(cfg.poll_interval_sec, cfg.exit_check_sec)
-            wake.wait(max(0.0, interval - (time.monotonic() - started)))
-            gap = time.monotonic() - started
-            if gap < MIN_POLL_GAP_SEC:  # záplava zpráv (spam na peněženku) nesmí zahltit RPC
-                time.sleep(MIN_POLL_GAP_SEC - gap)
-        self.state.save()
+        try:
+            while not self.stop.is_set():
+                started = time.monotonic()
+                wake.clear()
+                self._beat("smyčka")
+                counts = (self.tx_processed, self.trader_sells_copied, self.skipped_old)
+                self.apply_requests()
+                ok, failed = self.poll_once() or (0, 0)
+                self._after_poll(ok, failed)
+                gap = self.take_gap()  # spánek / zaseknutí (i během sledování)
+                if gap is not None:
+                    last_exit_check, force_reconcile = 0.0, True  # stop lossy a zůstatky traderů hned
+                    catchup = catchup or gap
+                if self.now() - last_exit_check >= cfg.exit_check_sec:
+                    self.check_exits()
+                    last_exit_check = self.now()
+                if force_reconcile or (cfg.trader_reconcile_min > 0
+                                       and self.now() - last_reconcile >= cfg.trader_reconcile_min * 60):
+                    self.reconcile_all()  # po výpadku i s trader_reconcile_min 0: neověří, ale nic nerozbije
+                    last_reconcile, force_reconcile = self.now(), False
+                if catchup is not None and not self.stop.is_set():
+                    n, sells, old = (a - b for a, b in zip(
+                        (self.tx_processed, self.trader_sells_copied, self.skipped_old), counts))
+                    self.notifier.send(f"✅ Dohledáno: {n} transakcí, {sells} prodejů tradera zkopírováno, "
+                                       f"{old} starých přeskočeno.")
+                    catchup = None
+                if cfg.heartbeat_hours > 0 and self.now() - last_heartbeat >= cfg.heartbeat_hours * 3600:
+                    self.heartbeat()
+                    last_heartbeat = self.now()
+                if self.now() - last_clock >= CLOCK_CHECK_SEC:
+                    self.check_clock()
+                    last_clock = self.now()
+                if self.now() - last_uptime_flush >= UPTIME_FLUSH_SEC:
+                    self.flush_uptime()
+                    last_uptime_flush = self.now()
+                if self.now() - last_alive_save >= ALIVE_SAVE_SEC:
+                    self.state.save()  # last_alive: začátek případného výpadku na minutu přesně
+                    last_alive_save = self.now()
+                # Dotazování běží vždy v pravidelném tempu, websocket nás jen probudí dřív.
+                interval = min(cfg.poll_interval_sec, cfg.exit_check_sec)
+                wake.wait(max(0.0, interval - (time.monotonic() - started)))
+                elapsed = time.monotonic() - started
+                if elapsed < MIN_POLL_GAP_SEC:  # záplava zpráv (spam na peněženku) nesmí zahltit RPC
+                    time.sleep(MIN_POLL_GAP_SEC - elapsed)
+        finally:
+            done.set()
+        self.mark_clean_shutdown()
         if watcher is not None:
             watcher.stop()
         self.notifier.send("⏹️ Bot zastaven (vše uloženo).")

@@ -141,8 +141,23 @@ Podle výsledku nastav filtry. Postup je v [MEMECOIN_PLAYBOOK.md](MEMECOIN_PLAYB
 kapitola 8. Tamtéž najdeš základy memecoinů a případové studie.
 
 Při prvním spuštění bot starou historii nekopíruje a začne až od nových obchodů.
-Bot musí běžet pořád. Na notebooku to stačí na zkoušku, na ostrý provoz je lepší
-levný VPS (cca 100–150 Kč/měsíc).
+Bot musí běžet pořád. Na notebooku to stačí na zkoušku (viz [Bot na Macu](#bot-na-macu)),
+na ostrý provoz je lepší levný VPS (cca 100–150 Kč/měsíc).
+
+### Bot na Macu
+
+Když Mac usne, bot stojí: nekopíruje prodeje traderů, nehlídá stop loss ani take profit.
+Proto `run` na Macu sám spustí `caffeinate` (`prevent_mac_sleep: true`, výchozí) a v logu
+napíše „Mac neusne, dokud bot běží“. Platí jen, dokud bot běží, a jen v zásuvce: **zavřené víko
+na baterii Mac uspí i tak**. Nech ho tedy zapojený a víko otevřené (nebo s externím monitorem).
+Ručně to jde i bez bota: `caffeinate -i -m -s` v dalším terminálu (Ctrl+C ukončí).
+
+Když Mac přesto usnul, bot to po probuzení pozná („😴 Bot 47 min nejel (počítač spal).
+Dohledávám zmeškané obchody…“), hned zkontroluje stop lossy, dočte zmeškané transakce
+traderů, ověří jejich zůstatky a pošle „✅ Dohledáno: …“. Výpadek zapíše do `state/outages.csv`.
+
+Log se mimo server ukládá i do `state/bot.log` (s datem, max. 5 souborů po 5 MB), takže
+nezmizí se zavřeným terminálem.
 
 ## Provoz na serveru (VPS)
 
@@ -175,6 +190,8 @@ stačí levný server, např. Hetzner Cloud CX22 (~4–6 € měsíčně, Ubuntu
    journalctl -u copytrader -f
    ```
 
+   Všechno od půlnoci: `journalctl -u copytrader --since today`.
+
 Stav a skóre:
 
 ```bash
@@ -183,8 +200,48 @@ cd /opt/copytrader/copytrade_bot && sudo -u copytrader ../.venv/bin/python -m co
 
 Aktualizace na novou verzi: spusť znovu příkaz z bodu 2 (nastavení a historie zůstanou).
 Bot běží pod vlastním uživatelem bez práv roota a smí zapisovat jen do `state/`. Když spadne
-nebo se server restartuje, systemd ho za 10 s spustí znovu. Každý den pošle na Telegram
-„💓 Bot běží“ – když zpráva nepřijde, něco je špatně.
+nebo se server restartuje, systemd ho za 10 s spustí znovu. Když se zasekne (15 min bez
+jediného kroku), systemd watchdog ho zabije a spustí znovu. Každý den pošle na Telegram
+„💓 Bot běží“ se souhrnem provozu. Rychleji se o pádu dozvíš přes healthchecks.io – viz
+[Hlídání provozu](#hlídání-provozu).
+
+### Hlídání provozu
+
+Mrtvý bot sám nic neoznámí. Proto:
+
+- **Dead-man's switch (healthchecks.io, zdarma).** Na https://healthchecks.io založ check
+  (Period 5 min, Grace 10 min), v Integrations zapni Telegram nebo e-mail a Ping URL dej do
+  `.env` jako `HEALTHCHECK_URL=https://hc-ping.com/…`. Bot ji pingne každých
+  `healthcheck_ping_sec` (60 s), ale jen když smyčka opravdu běží. Když bot spadne, zasekne
+  se, server vypadne nebo Mac usne, pingy přestanou a do ~10 min ti napíše healthchecks.io.
+  Když nejde RPC, bot posílá `/fail` (check zčervená hned). Služba dostane jen náhodné UUID,
+  žádná data o obchodech. Výpadek healthchecks.io bota neohrozí.
+- **Zaseknutí.** Když smyčka 5 min (`stall_alert_sec`) nepokročí (visící síťové volání),
+  přijde „🧊 Bot se zasekl: 5 min bez průchodu smyčkou (poslední krok: …). Stop lossy teď
+  nefungují.“ a do logu výpis, kde která část programu stojí. Po rozjetí „✅ Bot zase běží“.
+  Na serveru ho po 15 min restartuje systemd watchdog.
+- **Výpadek RPC.** Když 3 min (`rpc_down_alert_sec`) nejde načíst žádného tradera: „📡 RPC
+  3 min nefunguje (…). Obchody traderů teď nevidím; prodeje podle ceny (Jupiter) běží.“, po
+  návratu „📡 RPC zase funguje“. Stejně tak „💱 Jupiter … nedává ceny“, když 10 min nedá cenu
+  žádné otevřené pozici (stop loss a take profit pak nefungují).
+- **Spánek, zaseknutí, restart.** Když bot nejel déle než `gap_alert_sec` (2 min), napíše
+  proč (počítač spal / zaseknutí / restart / pád), hned zkontroluje výstupy a zůstatky
+  traderů, dočte zmeškané obchody a pošle souhrn „✅ Dohledáno: 12 transakcí, 1 prodejů
+  tradera zkopírováno, 9 starých přeskočeno.“ Každý výpadek je řádek v `state/outages.csv`
+  (začátek, konec, minuty, příčina `restart` = řádně ukončený, `crash` = pád nebo vypnutí,
+  `sleep` = spánek počítače, `stall` = zaseknutí).
+- **Uptime.** Minuty, kdy bot běžel a viděl obchody (a kdy nešlo RPC), se ukládají do
+  `state/uptime.json` (120 dní). `status` a denní „💓 Bot běží“ ukazují „Uptime 7 dní: 98,7 %
+  (nejdelší výpadek 47 min), zmeškané výstupy: 1, duplicity: 0“ – to jsou čísla pro kritérium
+  spolehlivosti v [BUSINESS_REVIEW.md](BUSINESS_REVIEW.md) (≥ 99 % uptime, žádný zmeškaný
+  prodej, žádný dvojitý nákup).
+- **Dvojitý nákup.** Když bot koupí podruhé na stejný obchod tradera (otevřená pozice nebo
+  uzavřená za 24 h), napíše „❗ Dvojitý nákup na stejný signál – zastav bota a prověř“
+  a zastaví nové nákupy (jako `halt`, pokračovat `resume`).
+- **Hodiny.** Při startu a každých 6 h bot porovná hodiny počítače s časem posledního bloku.
+  Rozdíl nad `max_clock_skew_sec` (10 s) rozbije kontrolu stáří obchodu – přijde „⏰ Hodiny
+  počítače se liší od blockchainu…“ s návodem (Mac: Nastavení › Obecné › Datum a čas ›
+  nastavit automaticky; VPS: `timedatectl set-ntp true`).
 
 Restart je bezpečný i uprostřed obchodu: každou transakci si bot zapíše do `state/state.json`
 ještě před odesláním. Po startu ji dohledá na blockchainu – nekoupí podruhé a prodej
@@ -200,8 +257,8 @@ Další pojistky stavu:
   (třeba na Macu, když už běží služba) hned skončí s hláškou „Bot už běží“.
 - **Žádné klíče v logu ani na Telegramu.** Chybové hlášky obsahují URL i s klíčem (Helius
   `?api-key=…`, token Telegram bota). Bot je před zápisem do logu i před odesláním skryje,
-  stejně jako hodnoty `SOLANA_PRIVATE_KEY`, `TELEGRAM_BOT_TOKEN`, `JUPITER_API_KEY`
-  a `X_BEARER_TOKEN` a dlouhé base58 řetězce (privátní klíč; z podpisu transakce zůstane začátek).
+  stejně jako hodnoty `SOLANA_PRIVATE_KEY`, `TELEGRAM_BOT_TOKEN`, `JUPITER_API_KEY`,
+  `X_BEARER_TOKEN` a `HEALTHCHECK_URL` a dlouhé base58 řetězce (privátní klíč; z podpisu transakce zůstane začátek).
 - **Odvážné nastavení.** Když `config.yaml` výslovně nastaví pojistky riskantněji než výchozí
   hodnoty (`position_pct`, `max_total_pct`, `max_open_positions`, `sol_reserve`,
   `max_daily_loss_sol`, `trader_max_loss_sol`, `min_buy_sol`), bot je při startu vypíše jednou
@@ -425,7 +482,13 @@ nastav `paper_fill_delay_sec` podle mediánu `fill_delay_s` z live řádků den�
 | `rebuy_cooldown_min` | prodaný token tolik minut (výchozí 240) znovu nekupovat, ani když ho trader koupí znovu. Orangie sám přiznal, že ztrácí právě opakovaným nákupem coinu, na kterém už vydělal ([X](https://x.com/orangie/status/1841682922987831606)) |
 | `quick_dump_sec`, `max_quick_dumps` | když trader z naší kopie poprvé prodá do 60 s po našem nákupu a my na tom proděláme, je to „rychlý prodej“. 3 z posledních 10 kopií = bot ho pozastaví (může prodávat do kopírovačů, nebo je na kopírování moc rychlý). Počet je ve `status` ve sloupci „rychlé“ |
 | `max_drawdown_pct` | pojistka celého účtu: když kapitál (volné SOL + vložené v pozicích) klesne o tolik % od prvního nákupu (výchozí 40), bot přestane kupovat a ozve se. Prodeje běží dál. Pokračovat (nebo po vkladu/výběru): `python -m copytrader reset-equity` (bot může běžet, převezme to sám) |
-| `heartbeat_hours` | jednou za tolik hodin (výchozí 24) zpráva „💓 Bot běží“ se souhrnem. Když nepřijde, bot nejede |
+| `heartbeat_hours` | jednou za tolik hodin (výchozí 24) zpráva „💓 Bot běží“ se souhrnem a uptime. Když nepřijde, bot nejede |
+| `healthcheck_ping_sec` | jak často (výchozí 60 s) pingnout `HEALTHCHECK_URL` z `.env` (healthchecks.io). Pinguje jen běžící smyčka; při výpadku RPC `/fail`. Bez `HEALTHCHECK_URL` nic. Viz [Hlídání provozu](#hlídání-provozu) |
+| `stall_alert_sec` | smyčka tolik s (výchozí 300) nepokročí = „🧊 Bot se zasekl“ a výpis vláken do logu, po rozjetí „✅ Bot zase běží“. Spánek počítače se nepočítá. 0 = vypnuto |
+| `rpc_down_alert_sec` | RPC tolik s (výchozí 180) nejde u žádného tradera = „📡 RPC nefunguje“, po návratu „📡 RPC zase funguje“. 0 = vypnuto |
+| `gap_alert_sec` | bot nejel déle než tolik s (výchozí 120: spánek, zaseknutí, restart, pád) = oznámení, řádek v `state/outages.csv`, hned kontrola výstupů a zůstatků traderů a souhrn dohledaných obchodů. 0 = vypnuto |
+| `max_clock_skew_sec` | hodiny počítače se od času posledního bloku liší o víc (výchozí 10 s, menší nejde – blok je 1–2 s pozadu) = upozornění. Kontroluje se při startu a každých 6 h. 0 = vypnuto |
+| `prevent_mac_sleep` | `true` (výchozí): na Macu `run` spustí `caffeinate`, aby počítač neusnul, dokud bot běží. Zavřené víko na baterii ho uspí i tak. Viz [Bot na Macu](#bot-na-macu) |
 | `close_token_accounts` | live: po prodeji celé pozice zavřít prázdný token účet. Vrátí ~0.002 SOL nájmu, u obchodu za 0.1 SOL je to ~2 % |
 | `paper_tx_cost_sol` | papír: kolik SOL odečíst za každou simulovanou transakci (poplatek sítě a priority fee, výchozí 0.002 – review odhaduje 0.003–0.006 SOL za nákup i prodej dohromady). Papírové výsledky pak nejsou lepší, než by byly naživo. Strhne se i u swapu, který by naživo selhal (počítá se do zisku/ztráty, v deníku řádek `failed_swap`) |
 | `paper_fill_delay_sec` | papír: po kolika s (výchozí 3) se Jupiter zeptá znovu a obchod se vyplní za tu pozdější cenu, jako když skutečná transakce přistane na chainu. Cena utekla víc než skluz = swap „selže“, zaplatí se jen poplatek. Po tu dobu bot stojí (viz [Deník obchodů](#deník-obchodů-tradescsv)). 0 = vypnuto, max 30 |
@@ -447,6 +510,7 @@ nastav `paper_fill_delay_sec` podle mediánu `fill_delay_s` z live řádků den�
 | velikost pozice jako % účtu, strop expozice | ano, `position_pct`, `max_total_pct` |
 | denní limit ztráty, skóre traderů | ano, `max_daily_loss_sol`, `trader_max_loss_sol`, `status` |
 | pojistka celého účtu, heartbeat, vrácení nájmu token účtů | ano, `max_drawdown_pct`, `heartbeat_hours`, `close_token_accounts` |
+| hlídání provozu: dead-man's switch, watchdog, uptime | ano, `HEALTHCHECK_URL` (healthchecks.io zdarma), systemd watchdog, `state/outages.csv`, `state/uptime.json` |
 | nekupovat znovu po prodeji, odhalit tradera, který prodává do kopírovačů | ano, `rebuy_cooldown_min`, `max_quick_dumps` |
 | sociální signály z X | ano: odkaz na hledání v každém oznámení zdarma; s `X_BEARER_TOKEN` po nákupu i počet příspěvků, reakcí a autorů (~0,05 $ za kontrolu) |
 | žebříček traderů (Kolscan, GMGN) | ručně: vybereš na webu, přidáš `add-trader` (Kolscan automatizaci zakazuje) |

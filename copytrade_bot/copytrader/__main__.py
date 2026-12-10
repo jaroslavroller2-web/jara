@@ -28,6 +28,7 @@ from .dexscreener import DexScreener
 from .xsignal import XClient
 from .executor import LiveExecutor, PaperExecutor, SkipTrade
 from .jupiter import Jupiter, JupiterError
+from .liveness import add_file_log, keep_mac_awake, uptime_summary
 from .notify import Notifier
 from .redact import LOG_DATEFMT, LOG_FORMAT, install_log_redaction
 from .parser import LAMPORTS_PER_SOL, parse_swap
@@ -40,6 +41,10 @@ def cmd_run(args) -> None:
     install_log_redaction()  # klíče z URL (Helius ?api-key=, Telegram) nesmí do logu
     cfg = load_config(args.config)
     lock = acquire_lock(cfg.state_dir)  # druhý bot nad stejným stavem skončí hned tady
+    # Log i do state/bot.log (mimo systemd) – jen tady: status/stats jsou samostatné procesy
+    # a rotovaly by stejný soubor současně. Až po zámku: zapisuje jen jeden bot.
+    add_file_log(cfg.state_dir)
+    caffeinate = keep_mac_awake(cfg.prevent_mac_sleep)
     rpc = SolanaRpc(cfg.rpc_url)
     jup = Jupiter(cfg.jupiter_url, cfg.jupiter_api_key)
     state = State.load(cfg.state_dir, cfg.paper_start_sol)
@@ -57,9 +62,11 @@ def cmd_run(args) -> None:
     try:
         bot.run_forever()
     except KeyboardInterrupt:
-        state.save()
+        bot.mark_clean_shutdown()  # Ctrl+C = řádné ukončení, výpadek do dalšího startu je restart
         print("\nUkončeno.")
     finally:
+        if caffeinate is not None:
+            caffeinate.terminate()
         if lock is not None:
             lock.close()
 
@@ -89,6 +96,8 @@ def cmd_status(args) -> None:
     today = state.daily_pnl_sol.get(datetime.now().strftime("%Y-%m-%d"), 0.0)
     limit = f" (denní limit -{cfg.max_daily_loss_sol} SOL)" if cfg.max_daily_loss_sol > 0 else ""
     print(f"Dnes: {today:+.4f} SOL{limit}")
+    print(uptime_summary(cfg.state_dir, sum(s.missed_exits for s in state.trader_stats.values()),
+                         state.duplicates))
     print_scorecard(cfg, state)
     if not state.positions:
         print("Žádné otevřené pozice.")

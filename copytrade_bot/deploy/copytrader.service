@@ -11,6 +11,12 @@ Restart=always
 RestartSec=10
 # Při stop/restart bot dokončí rozdělaný obchod (čekání na potvrzení až 90 s) a uloží stav.
 TimeoutStopSec=180
+# Watchdog: bot hlásí systemd „žiju“ při každém kroku. Když 15 min nepřijde nic (bot se
+# zasekl), systemd ho zabije a za 10 s spustí znovu. 15 min je víc než nejdelší běžný krok
+# (potvrzení transakce 90 s + opakování); restart uprostřed obchodu je bezpečný – transakce
+# je v state.json zapsaná ještě před odesláním.
+WatchdogSec=900
+NotifyAccess=main
 # Bezpečnost: bot smí zapisovat jen do state/, zbytek systému vidí jen pro čtení.
 NoNewPrivileges=true
 ProtectSystem=strict
