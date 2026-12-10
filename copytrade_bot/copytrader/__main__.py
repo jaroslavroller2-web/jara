@@ -10,6 +10,7 @@
     python -m copytrader risk [ADRESA]    # % účtu na obchod, risk/reward, kde trader seká ztráty
     python -m copytrader inspect WALLET   # ukáže poslední obchody peněženky (ověření)
     python -m copytrader stats            # kolik obchodů denně traderi dělají
+    python -m copytrader replay [ADRESA]  # kolik z výnosu tradera udrží kopie se zpožděním 5/15/60 s
 """
 from __future__ import annotations
 
@@ -351,6 +352,62 @@ def cmd_risk(args) -> None:
         print(format_risk(name, risk_profile(signals), covered) + "\n")
 
 
+def cmd_replay(args) -> None:
+    """Historický replay kopií se zpožděním. Na bota nesahá – jen čte chain a píše do
+    state/replay_cache."""
+    from .redact import redact
+    from .replay import HELIUS_NOTE, CachedRpc, format_replay, is_public_rpc, parse_delays, replay_trader
+    from .rpc import RpcError
+
+    import requests
+
+    cfg = load_config(args.config)
+    delays = parse_delays(args.delays)
+    url = args.rpc or cfg.rpc_url
+    bankroll = args.bankroll if args.bankroll is not None else cfg.paper_start_sol
+    if bankroll <= 0:
+        raise SystemExit("--bankroll musí být kladné")
+    public = is_public_rpc(url)
+    if public:
+        print(HELIUS_NOTE + "\n")
+    crpc = CachedRpc(SolanaRpc(url, retries=2), Path(cfg.state_dir) / "replay_cache")
+    jup = Jupiter(cfg.jupiter_url, cfg.jupiter_api_key)
+    rate_cache: list = []
+
+    def current_rate():
+        if not rate_cache:
+            try:
+                rate_cache.append(jup.sol_price_usd())
+            except (JupiterError, KeyError, ValueError, TypeError):
+                rate_cache.append(None)
+        return rate_cache[0]
+
+    targets = [(args.wallet[:8], args.wallet)] if args.wallet else [
+        (t.name, t.wallet) for t in cfg.traders if t.enabled
+    ]
+    for name, wallet in targets:
+        try:
+            print(f"Stahuji transakce {name} (může to pár minut trvat)…", flush=True)
+            signals, covered = collect_signals(crpc, wallet, args.days, args.max_tx,
+                                               progress=lambda n: print(f"  {n} transakcí…", flush=True))
+            if covered < args.days - 0.01:
+                print(f"  Pozor: historie pokrývá jen {covered:.1f} dne (limit --max-tx nebo RPC).")
+                if not public:
+                    print("  " + HELIUS_NOTE)
+            print("Přehrávám obchody (ceny ostatních v poolu po jeho nákupu a prodeji)…", flush=True)
+            res = replay_trader(
+                crpc, wallet, signals, cfg, delays, bankroll, max_pages=args.max_pages,
+                max_trades=args.max_trades, current_rate=current_rate,
+                progress=lambda i, n: print(f"  {i}/{n} obchodů…", flush=True) if i % 10 == 0 else None,
+            )
+            print(format_replay(name, res, covered) + "\n")
+        except (RpcError, requests.RequestException, OSError) as exc:
+            print(f"Replay {name} teď nejde: {redact(exc)}")
+            print("  " + HELIUS_NOTE + "\n")
+    print(f"RPC dotazů: {crpc.calls} (stažené transakce jsou v {Path(cfg.state_dir) / 'replay_cache'}, "
+          "další běh je nestahuje znovu).")
+
+
 def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, datefmt=LOG_DATEFMT)
     install_log_redaction()
@@ -391,6 +448,16 @@ def main(argv: list[str] | None = None) -> None:
     rk.add_argument("--max-tx", type=int, default=5000, help="max. transakcí na tradera")
     rk.add_argument("--rpc")
     rk.set_defaults(func=cmd_risk)
+    rp = sub.add_parser("replay", help="kolik z výnosu tradera udrží kopie se zpožděním (historie z chainu)")
+    rp.add_argument("wallet", nargs="?", help="jen tahle peněženka (jinak všichni zapnutí z configu)")
+    rp.add_argument("--days", type=float, default=30)
+    rp.add_argument("--delays", default="5,15,60", help="zpoždění kopie v sekundách, např. 5,15,60")
+    rp.add_argument("--max-tx", type=int, default=5000, help="max. transakcí tradera")
+    rp.add_argument("--max-trades", type=int, default=200, help="přehrát nejvýš tolik posledních obchodů")
+    rp.add_argument("--max-pages", type=int, default=20, help="max. stránek historie poolu na jedno okno")
+    rp.add_argument("--bankroll", type=float, help="velikost účtu pro výpočet nákupu (výchozí paper_start_sol)")
+    rp.add_argument("--rpc")
+    rp.set_defaults(func=cmd_replay)
     args = p.parse_args(argv)
     args.func(args)
 

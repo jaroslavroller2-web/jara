@@ -7,12 +7,14 @@
 > - daily "bot is alive" message (`heartbeat_hours`);
 > - live mode closes empty token accounts after a sale to recover ~0.002 SOL rent;
 > - no re-buy of a sold token (`rebuy_cooldown_min`), auto-pause of traders who dump on copiers;
-> - unconfirmed transactions are tracked instead of double-selling or booking phantom losses.
+> - unconfirmed transactions are tracked instead of double-selling or booking phantom losses;
+> - historical replay with 5/15/60 s delays (`python -m copytrader replay`, §7.1): how much of
+>   the trader's per-trade return a copy keeps, the crowd pump after his buys, and the 50 % rule.
 >
 > Corrections: the bot already had a total exposure cap (`max_total_sol`) and a position cap
 > (`max_open_positions`) when this was written; the review's "no limit on total exposure" refers
 > to the defaults (1 SOL = the whole bankroll), which is fair.
-> Not done yet: historical replay with delays, re-quoting paper fills after a delay, VPS hardening.
+> Not done yet: re-quoting paper fills after a delay, VPS hardening.
 
 # Verdict: copy-trading Solana memecoin traders with 1 SOL
 

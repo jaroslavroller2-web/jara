@@ -29,6 +29,8 @@ class RoundTrip:
     closed: int
     buys: int
     sells: int
+    # Všechny obchody tradera v tomhle tokenu (nákupy i prodeje) v čase – pro replay.
+    signals: list[SwapSignal] = field(default_factory=list, repr=False)
 
     @property
     def return_pct(self) -> float:
@@ -37,6 +39,33 @@ class RoundTrip:
     @property
     def hold_min(self) -> float:
         return (self.closed - self.opened) / 60
+
+    @property
+    def first_buy(self) -> SwapSignal | None:
+        return next((s for s in self.signals if s.side == "buy"), None)
+
+    @property
+    def buy_sig(self) -> str | None:
+        b = self.first_buy
+        return b.signature if b else None
+
+    @property
+    def buy_time(self) -> int:
+        b = self.first_buy
+        return (b.block_time or self.opened) if b else self.opened
+
+    @property
+    def exits(self) -> list[SwapSignal]:
+        return [s for s in self.signals if s.side == "sell"]
+
+    @property
+    def sell_sig(self) -> str | None:
+        ex = self.exits
+        return ex[-1].signature if ex else None
+
+    @property
+    def sell_time(self) -> int:
+        return self.closed
 
 
 @dataclass
@@ -80,11 +109,13 @@ def risk_profile(signals: Iterable[SwapSignal]) -> RiskProfile:
                 continue  # míchání měn v jednom tokenu – nepočítat
             if not p:
                 p = open_[s.mint] = {"quote": s.quote, "cost": 0.0, "proceeds": 0.0, "held": 0.0,
-                                     "bought": 0.0, "opened": s.block_time or 0, "buys": 0, "sells": 0}
+                                     "bought": 0.0, "opened": s.block_time or 0, "buys": 0, "sells": 0,
+                                     "signals": []}
             p["cost"] += s.quote_amount
             p["held"] += s.token_amount_raw
             p["bought"] += s.token_amount_raw
             p["buys"] += 1
+            p["signals"].append(s)
         else:
             p = open_.get(s.mint)
             if not p or p["quote"] != s.quote:
@@ -92,9 +123,10 @@ def risk_profile(signals: Iterable[SwapSignal]) -> RiskProfile:
             p["proceeds"] += s.quote_amount
             p["held"] -= s.token_amount_raw
             p["sells"] += 1
+            p["signals"].append(s)
             if p["held"] <= p["bought"] * CLOSED_DUST or s.sell_fraction >= 0.99:
                 prof.trips.append(RoundTrip(s.mint, p["quote"], p["cost"], p["proceeds"], p["opened"],
-                                            s.block_time or p["opened"], p["buys"], p["sells"]))
+                                            s.block_time or p["opened"], p["buys"], p["sells"], p["signals"]))
                 del open_[s.mint]
     prof.open_positions = len(open_)
     return prof

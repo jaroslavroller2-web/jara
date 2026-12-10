@@ -106,6 +106,32 @@ Měří se ze skutečných obchodů na blockchainu, ne z toho, co trader říká
 jen ~1,5 dne historie – na 30 dní potřebuješ Helius (zdarma). Pod 30 uzavřených obchodů jsou
 čísla jen orientační.
 
+Kolik z výnosu tradera by udržela kopie, která přijde o 5, 15 nebo 60 s později (replay
+historie, bez jediného obchodu – na bota nesahá):
+
+```bash
+python -m copytrader replay --days 30 --delays 5,15,60
+```
+
+Pro každý uzavřený obchod tradera se z cizích swapů ve stejném poolu zjistí, za kolik se dalo
+koupit d sekund po jeho nákupu a prodat d sekund po jeho prodejích (medián prvních 3 swapů;
+cena starší než d + 30 s se nepoužije a obchod je „nedostupné“). Kopie kupuje jen jednou jako
+bot (dokupy tradera ne), prodává stejné podíly jako on, platí `paper_tx_cost_sol` za transakci
+a přeskočí nákupy dražší o víc než `max_entry_premium_pct`. Výnos tradera se pro srovnání
+počítá taky jen z jeho prvního nákupu. Výpis ukáže:
+- jak cena vyletí 5/15/30 s po jeho nákupu (dav kopírovačů),
+- pro každé zpoždění: Ø výnos tradera a kopie, medián kopie, 95% interval spolehlivosti
+  (bootstrap), kolik % jeho výnosu kopie udrží, výsledek bez nejlepšího obchodu,
+- VERDIKT podle [BUSINESS_REVIEW.md](BUSINESS_REVIEW.md): kopie udrží pod 50 % = nevyplatí se
+  kopírovat. Pod 30 obchodů je to jen orientační.
+
+Potřebuje Helius RPC (zdarma) – veřejné RPC drží jen ~1,5 dne historie. Stažené transakce se
+ukládají do `state/replay_cache/`, další běh (třeba s jinými zpožděními) je nestahuje znovu.
+Další volby: `--max-trades` (výchozí 200 posledních obchodů), `--max-pages` (stránek historie
+poolu na jedno okno, výchozí 20), `--bankroll` (účet pro výpočet nákupu, výchozí
+`paper_start_sol`). Take profit a stop loss se nesimulují; obchody, které trader ještě drží,
+se nepočítají. Kladný výsledek je jen hrubé síto – pak ještě papírový režim.
+
 Podle výsledku nastav filtry. Postup je v [MEMECOIN_PLAYBOOK.md](MEMECOIN_PLAYBOOK.md),
 kapitola 8. Tamtéž najdeš základy memecoinů a případové studie.
 
