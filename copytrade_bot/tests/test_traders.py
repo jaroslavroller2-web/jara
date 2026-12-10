@@ -396,6 +396,72 @@ def test_run_loop_reconciles_flooded(tmp_path, monkeypatch):
     assert calls == [1]
 
 
+def steady_stream(bot, rpc, per_poll, polls, gap=0.5):
+    """Websocket: každá cizí transakce bota probudí, dotaz tedy každých MIN_POLL_GAP_SEC."""
+    rpc.add(noise_tx("start", block_time=NOW - 1))
+    bot.poll_once()
+    n = 0
+    for step in range(polls):
+        later(bot, step * gap)
+        for _ in range(per_poll):
+            rpc.add(noise_tx(f"s{n:05d}", block_time=int(NOW + step * gap)))
+            n += 1
+        bot.poll_once()
+    return n
+
+
+def test_steady_flood_with_frequent_polls_is_detected(tmp_path):
+    bot, rpc, state, _, notes = setup(tmp_path)  # výchozí práh 600 za minutu
+    steady_stream(bot, rpc, 11, 240)  # 22 za sekundu = 1320 za minutu, po 11 na dotaz
+    assert "orangie" in state.flooded_traders
+    assert len(flood_messages(notes)) == 1
+    assert len([s for s in rpc.fetched if s.startswith("s0")]) < botmod.FLOOD_MIN_SIGS
+
+
+def test_steady_stream_below_limit_with_frequent_polls_is_not_flood(tmp_path):
+    bot, rpc, state, _, notes = setup(tmp_path)
+    n = steady_stream(bot, rpc, 4, 240)  # 8 za sekundu = 480 za minutu
+    assert state.flooded_traders == {}
+    assert len([s for s in rpc.fetched if s.startswith("s0")]) == n
+
+
+def test_steady_flood_with_frequent_polls_never_clears(tmp_path):
+    bot, rpc, state, _, notes = setup(tmp_path)
+    steady_stream(bot, rpc, 11, 1300)  # 10 min 50 s
+    assert "orangie" in state.flooded_traders
+    assert not any("zahlcení skončilo" in m for m in notes.messages)
+
+
+def test_disabled_flooded_trader_is_forgotten(tmp_path):
+    bot, rpc, state, _, notes = setup(tmp_path)
+    flood(rpc, 1000, NOW - 30, 30)
+    bot.poll_once()
+    assert "orangie" in state.flooded_traders
+    bot.cfg.traders[0].enabled = False  # podle rady v oznámení
+    later(bot, 60)
+    bot.poll_once()
+    assert state.flooded_traders == {}
+    assert State.load(tmp_path, 1.0).flooded_traders == {}
+    assert "Zahlcení" not in bot.heartbeat()
+    bot.cfg.traders[0].enabled = True  # o den později, záplava dávno skončila
+    later(bot, 86_400)
+    rpc.add(buy_tx(2.0, 1_000_000_000, sig="realbuy", block_time=NOW + 86_400))
+    bot.poll_once()
+    assert state.flooded_traders == {}
+    assert "realbuy" in rpc.fetched and MINT in state.positions
+
+
+def test_heartbeat_ignores_flood_of_trader_not_followed(tmp_path):
+    bot, rpc, state, _, notes = make_bot(tmp_path)
+    bot.cfg.traders.append(Trader("cented", "CyaE1VxvBrahnPWkqm5VsdCvyS2QmNht2UFrKJHga54o",
+                                  enabled=False))
+    state.flooded_traders["cented"] = {"since": 0.0, "rate": 1300.0}
+    state.flooded_traders["smazany"] = {"since": 0.0, "rate": 900.0}  # už není v configu
+    assert "Zahlcení" not in bot.heartbeat()
+    bot.poll_once()
+    assert state.flooded_traders == {}
+
+
 def test_status_and_heartbeat_show_flood(tmp_path, capsys):
     bot, rpc, state, _, notes = make_bot(tmp_path)
     state.flooded_traders["orangie"] = {"since": NOW, "rate": 1000.0}
@@ -447,3 +513,25 @@ def test_new_keys_documented():
         assert f"\n{key}:" in example
         assert f"`{key}`" in readme
     assert "TRADERS.md" in readme
+
+
+def test_paper_instance_does_not_ping_live_healthcheck(tmp_path, monkeypatch):
+    """Druhá papírová instance vedle živého bota (TRADERS.md) čte stejný .env. Prázdné
+    HEALTHCHECK_URL= při spuštění má přednost, jinak by pingala check živého bota."""
+    (tmp_path / ".env").write_text("HEALTHCHECK_URL=https://hc-ping.com/abc\n")
+    live = write_cfg(tmp_path, "mode: paper\n")
+    monkeypatch.delenv("HEALTHCHECK_URL", raising=False)
+    assert load_config(live).healthcheck_url == "https://hc-ping.com/abc"
+    monkeypatch.setenv("HEALTHCHECK_URL", "")
+    assert load_config(live).healthcheck_url is None
+    doc = (ROOT / "TRADERS.md").read_text()
+    advice = doc[doc.index("**Až bot poběží naživo,**"):].split("\n- ")[0]
+    assert "HEALTHCHECK_URL= python -m copytrader --config config.paper.yaml run" in advice
+    assert "rpc_daily_budget" in advice
+
+
+def test_traders_doc_does_not_call_cented_flood_almost_all_successful():
+    doc = (ROOT / "TRADERS.md").read_text()
+    assert "skoro všechny jsou **úspěšné**" not in doc
+    assert "zátěž nesníží" not in doc
+    assert "31 %" in doc  # 9. 12.: 6 205 úspěšných z 20 000

@@ -33,11 +33,14 @@ RECONCILE_DROP_PCT = 25  # zůstatek klesl aspoň o tolik % = prodat stejný pod
 # Obchod tradera s blockTime nejvýš o tolik po kontrole zůstatku se bere jako už v ní započtený
 # (rozdíl hodin chainu a počítače). Prodej, který tím přehlédneme, zachytí další kontrola.
 RECONCILE_CLOCK_SLACK_SEC = 15
-# Zahlcená peněženka tradera (flood_max_sig_per_min): rychlost se posuzuje až od tolika nových
-# podpisů (pár rychlých obchodů tradera za sebou není záplava), zahlcení skončí, když dotazy
-# FLOOD_CLEAR_SEC ukazují pod polovinou prahu, a zůstatek tradera, od kterého držíme pozice, se
-# mezitím ověřuje každých FLOOD_RECONCILE_SEC (jeho prodeje bot nevidí).
+# Zahlcená peněženka tradera (flood_max_sig_per_min): rychlost se měří přes posledních
+# FLOOD_WINDOW_SEC podle blockTime (s websocketem se bot ptá každých MIN_POLL_GAP_SEC a jeden dotaz
+# vidí jen pár podpisů) a posuzuje se až od FLOOD_MIN_SIGS podpisů v tom okně (pár rychlých obchodů
+# tradera za sebou není záplava). Zahlcení skončí, když dotazy FLOOD_CLEAR_SEC ukazují pod polovinou
+# prahu, a zůstatek tradera, od kterého držíme pozice, se mezitím ověřuje každých
+# FLOOD_RECONCILE_SEC (jeho prodeje bot nevidí).
 FLOOD_MIN_SIGS = 20
+FLOOD_WINDOW_SEC = 60
 FLOOD_CLEAR_SEC = 600
 FLOOD_RECONCILE_SEC = 30
 MIN_POLL_GAP_SEC = 0.5  # i při záplavě zpráv z websocketu se ptát nejvýš 2x za sekundu
@@ -145,6 +148,8 @@ class CopyBot:
         self._budget_logged_day = ""  # den, kdy log už hlásil překročení rpc_daily_budget
         # --- zahlcení peněženek (flood_max_sig_per_min) ---
         self._newest_block_time: dict[str, int] = {}  # wallet -> blockTime nejnovějšího viděného podpisu
+        # wallet -> dávky podpisů z posledních FLOOD_WINDOW_SEC: (blockTime začátku, nejnovější, počet)
+        self._flood_window: dict[str, list[tuple[int, int, int]]] = {}
         self._incomplete: dict[str, int] = {}  # trader -> kolikrát za sebou nešlo dočíst všechny podpisy
         self._calm_since: dict[str, float] = {}  # zahlcený trader -> od kdy je provoz pod polovinou prahu
         usage = self.rpc_usage
@@ -202,6 +207,7 @@ class CopyBot:
         """Projde nové transakce všech traderů. Vrací (ok, failed): u kolika traderů se
         dotaz povedl / nepovedl – když nejde žádný, nefunguje RPC (oznámení v _after_poll)."""
         ok = failed = 0
+        self._forget_unfollowed_floods()
         for trader in self.traders:
             if self.stop.is_set():
                 break
@@ -231,20 +237,28 @@ class CopyBot:
             before = page[-1]["signature"]
         return sigs, False
 
-    def _sig_rate(self, trader: Trader, sigs: list[dict], complete: bool) -> float | None:
-        """Kolik podpisů za minutu peněženka dostává (podle blockTime nových podpisů). Když sahají
-        až k minulému dotazu, počítá se od posledního viděného podpisu. None = čas neznámý."""
+    def _sig_rate(self, trader: Trader, sigs: list[dict], complete: bool) -> tuple[float | None, int]:
+        """Kolik podpisů za minutu peněženka dostává za posledních FLOOD_WINDOW_SEC (podle blockTime)
+        a kolik jich v tom okně je. Dávka, která sahá až k minulému dotazu, začíná posledním viděným
+        podpisem a navazuje na dřívější dávky; jinak (výpadek, chybějící stránky) okno začíná znovu.
+        Bez nových podpisů = 0. None = čas neznámý."""
+        wallet = trader.wallet
         newest = sigs[0].get("blockTime") if sigs else None
-        start = self._newest_block_time.get(trader.wallet) if complete else None
+        prev = self._newest_block_time.get(wallet) if complete else None
         if newest:
-            self._newest_block_time[trader.wallet] = newest
+            self._newest_block_time[wallet] = newest
         if not sigs:
-            return 0.0
-        if start is None:
-            start = sigs[-1].get("blockTime")
+            return 0.0, 0
+        start = prev if prev is not None else sigs[-1].get("blockTime")
         if not newest or not start:
-            return None
-        return len(sigs) * 60 / max(1, newest - start)
+            self._flood_window.pop(wallet, None)
+            return None, len(sigs)
+        window = self._flood_window.get(wallet, []) if prev is not None else []
+        window = [b for b in window if b[1] >= newest - FLOOD_WINDOW_SEC]
+        window.append((start, newest, len(sigs)))
+        self._flood_window[wallet] = window
+        count = sum(b[2] for b in window)
+        return count * 60 / max(1, newest - window[0][0]), count
 
     def _check_flood(self, trader: Trader, sigs: list[dict], complete: bool) -> bool:
         """Hlídání zahlcené peněženky – ještě před stahováním transakcí. Zahlcená = víc podpisů za
@@ -257,12 +271,12 @@ class CopyBot:
             if self.state.flooded_traders.pop(name, None) is not None:
                 self.state.save()
             return False
-        rate = self._sig_rate(trader, sigs, complete)
+        rate, count = self._sig_rate(trader, sigs, complete)
         streak = 0 if complete else self._incomplete.get(name, 0) + 1
         self._incomplete[name] = streak
         flooded = self.state.flooded_traders.get(name)
         if flooded is None:
-            if rate is not None and len(sigs) >= FLOOD_MIN_SIGS and rate > limit:
+            if rate is not None and count >= FLOOD_MIN_SIGS and rate > limit:
                 why = f"~{rate:.0f} podpisů za minutu, práh flood_max_sig_per_min {limit:g}"
             elif streak >= 2:
                 why = (f"dvakrát za sebou víc než {self.cfg.catchup_max_pages * SIGNATURE_PAGE} "
@@ -288,6 +302,18 @@ class CopyBot:
         if rate is not None:
             flooded["rate"] = round(rate, 1)
         return True
+
+    def _forget_unfollowed_floods(self) -> None:
+        """Zahlcení vypnutého nebo z configu odebraného tradera zapomenout: bot ho nesleduje, tak se
+        o konci záplavy nedozví. Když ho uživatel zase zapne, posoudí se znovu od prvního dotazu."""
+        followed = {t.name for t in self.traders}
+        gone = [name for name in self.state.flooded_traders if name not in followed]
+        for name in gone:
+            del self.state.flooded_traders[name]
+            self._calm_since.pop(name, None)
+            log.info("%s už nesleduji – zahlcení zapomenuto", name)
+        if gone:
+            self.state.save()
 
     def _notify_flood(self, trader: Trader, why: str) -> None:
         msg = (f"🌊 {trader.name}: peněženku zahlcují cizí transakce ({why}). Nákupy od něj nekopíruji "
@@ -1396,8 +1422,10 @@ class CopyBot:
                f"Dnes {self.today_pnl():+.3f} SOL, celkem {s.realized_pnl_sol:+.3f} SOL.")
         if s.paused_traders:
             msg += " Pozastavení: " + ", ".join(s.paused_traders) + "."
-        if s.flooded_traders:
-            msg += " Zahlcení (nákupy nekopíruji): " + ", ".join(s.flooded_traders) + "."
+        followed = {t.name for t in self.traders}
+        flooded = [name for name in s.flooded_traders if name in followed]
+        if flooded:
+            msg += " Zahlcení (nákupy nekopíruji): " + ", ".join(flooded) + "."
         if s.halted:
             msg += f" Nákupy zastavené: {s.halted}."
         self.flush_uptime()
